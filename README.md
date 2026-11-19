@@ -10,6 +10,7 @@ Der Quellcode ist offen, damit jeder Kunde nachsehen kann, was auf seinem Rechne
 - **Liest** Systemdaten: Betriebssystem und Patchstand, offene Updates, Festplatten und Speicherplatz, RAID/SMART (Linux), Virenschutz (ESET, Defender), Sicherung (Windows Server Backup, Veeam), gestoppte Dienste, installierte Programme, Firewall-, RDP- und SMB-Einstellungen.
 - **Meldet** diese Daten per HTTPS an das CRM. Jeder Rechner hat ein eigenes Token, das im CRM jederzeit widerrufen werden kann.
 - **Ändert nichts** am System, mit einer Ausnahme: Fernbefehle (Windows-Updates installieren, Programme aktualisieren, Neustart) führt er nur aus, wenn sie im CRM **für genau dieses Gerät freigegeben** wurden. Standard ist aus, und jede Auslösung wird protokolliert.
+- **Selbstheilung (ab Version 0.25):** Auf Anweisung von IT-Solutions startet der Agent abgestürzte Windows-Dienste neu (höchstens zweimal am Tag je Dienst) und aktualisiert veraltete Defender-Signaturen. Er führt nur diese zwei Aktionen aus seiner festen Liste aus, stoppt nie etwas und startet auf Domänencontrollern, Hyper-V- und SQL-Servern keine Dienste. Abschaltbar je Kunde im CRM und am Gerät (`"selfHeal": false` in `agent-config.json`).
 - **Fernwartung als Ausweichweg (optional):** Schaltet IT-Solutions es im CRM für einen Kunden ein, installiert der Collector RustDesk (nur die freigegebene Version, Prüfung per SHA-256) und verbindet es mit dem eigenen Server von IT-Solutions; ausgeschaltet wird es wieder entfernt.
 - **Liest keine** Dokumente, Mails, Passwörter oder Browserdaten.
 

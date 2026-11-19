@@ -1,5 +1,5 @@
 # IT-Solutions Asset-Collector
-# collector-version: 24
+# collector-version: 25
 # Infrastruktur-Scan (nur lesend) -> POST an das CRM. Zusaetzlich fuehrt er die FESTEN Befehle
 # windows-update, winget-upgrade, rescan und reboot aus, wenn das CRM sie fuer dieses Geraet
 # freigegeben hat (Opt-in) und der Nutzer sie ausgeloest hat. Kein freies Skript.
@@ -9,7 +9,10 @@
 # (fixedPassword/passwordRev in der Antwort). Es wird lokal gesetzt, aber nie gespeichert oder zurueckgemeldet;
 # im Zustand steht nur seine Kennung (passwordRev). Ohne Kundenkennwort bleibt es beim eigenen Zufallskennwort.
 # Ab v23 meldet er zu jedem gestoppten Autostart-Dienst Ausloeser-Start, verzoegerten Start und Exit-Codes
-# (servicesDetail) - Grundlage der Selbstheilung (docs/plan-selbstheilung.md). Er heilt noch nichts.
+# (servicesDetail) - Grundlage der Selbstheilung (docs/plan-selbstheilung.md).
+# Ab v25 Selbstheilung Stufe 1: startet abgestuerzte Autostart-Dienste und aktualisiert Defender-Signaturen,
+# wenn das CRM es in der Antwort anweist (selfHeal) - nur Aktionen aus der festen Liste $SelfHealActions.
+# Lokal sperren: commands.off, "commands": false oder nur die Selbstheilung "selfHeal": false.
 #
 # Wird von der Scheduled Task "IT-Solutions Asset-Collector" als SYSTEM
 # ausgefuehrt. Konfiguration liegt in agent-config.json daneben.
@@ -41,7 +44,7 @@ $ErrorActionPreference = "Stop"
 # TLS 1.2 erzwingen (Windows PowerShell 5.1 nutzt sonst veraltetes TLS).
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$CollectorVersion = 24
+$CollectorVersion = 25
 $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHCURTOYeD6Az/Udz8JavYAf7SQmISWfe28nVhzskliDyYyy23RiS9NpEnS0tqMXBNr+tKz29N4wOhTdyhqsIyAulxN9rK+VA+WyF9lNBmTI94OvUJ3qeebgrJpHThdVILVVhqQVwUjTJvq2ZQDoCZcofdGYVWowBRyCewoW9KMnDsoEGXy/1/nuxKRB4GicQMo4P5+HMWbNQFf+c5n+qGKE3N4TdPUHQOE38i25y5zgJ8e88Olqhla2cKfhU5wwJhZ5JgvR/R6BSt0QAxdXmkOLtfjH8SWIyHLdaUXRQyWPo4cb2bDaUsEbL3R7IapkqejvGwQJMsamoGU9xVUP0+Cj/UlpVYWQ1wSmFnIZS02LG7bpAIfkeUEhc/3/iu2nJ/PV2dROIHZ1rlxNBwcmWb0QnaYEYHd1IGHdVCMBpx2ggmgChphkbhhaGd3r84ZRt3SmIefwmx025R/CgSX/6Fvsqih</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 # Zweiter Schluessel (v20): sein privater Teil liegt getrennt vom ersten (Passwort-Manager, nicht auf dem
 # Arbeitsplatz). Geht der erste verloren oder muss er ersetzt werden, laesst sich mit dem zweiten weiter
@@ -1319,6 +1322,93 @@ function Invoke-RustDesk($rd) {
   Set-RustDeskStateValues @{ state = $state; error = $err; id = $id; version = (Get-RustDeskInstalledVersion) }
 }
 
+# --- Selbstheilung Stufe 1 (v25, docs/plan-selbstheilung.md) -----------------------------------------
+# Das CRM entscheidet (lib/selfheal-rule.ts) und schickt in der Antwort selfHeal: [{ id, action, target }].
+# Ausgefuehrt wird NUR, was in $SelfHealActions steht - kein freier Befehl. Der Agent prueft selbst nach:
+# ein Dienst wird nur gestartet, wenn er jetzt Autostart UND gestoppt ist; gestoppt wird nie etwas.
+# Ergebnisse [{ id, ok, detail }] stehen im Zustand (selfHealResults) und gehen mit dem naechsten Bericht raus.
+$SelfHealActions = @("service-start", "defender-update")
+$SelfHealMaxPerRun = 5
+$SelfHealServiceWaitSec = 30
+
+# Huellen um Dienst- und Defender-Aufrufe (Test-Collector.ps1 ersetzt sie durch Testdoppel).
+function Get-AgentService([string]$name) {
+  # WQL: Backslash und Hochkomma mit Backslash maskieren
+  $n = $name.Replace("\", "\\").Replace("'", "\'")
+  return (Get-CimInstance -ClassName Win32_Service -Filter "Name='$n'" -ErrorAction Stop | Select-Object -First 1)
+}
+function Start-AgentService([string]$name) {
+  # ServiceController mit dem exakten Namen: keine Platzhalter-Auswertung ([ ] * ? in Dienstnamen)
+  $sc = New-Object System.ServiceProcess.ServiceController($name)
+  try {
+    $sc.Start()
+    $sc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds($SelfHealServiceWaitSec))
+  } finally { $sc.Dispose() }
+}
+function Update-AgentDefender { Update-MpSignature -ErrorAction Stop }
+
+function Test-SelfHealLocallyOff {
+  if (Test-CommandsLocallyOff) { return $true }
+  return [bool]($cfg.PSObject.Properties["selfHeal"] -and $cfg.selfHeal -eq $false)
+}
+
+# Grund, warum eine Anweisung nicht ausgefuehrt wird, sonst $null.
+function Get-SelfHealActionError($a) {
+  if ($null -eq $a) { return "leer" }
+  if (-not ($a.id -is [int] -or $a.id -is [long]) -or $a.id -le 0) { return "Kennung ungueltig" }
+  if ($SelfHealActions -cnotcontains [string]$a.action) { return "unbekannte Aktion" }
+  $t = [string]$a.target
+  if (-not $t -or $t.Length -gt 200) { return "Ziel ungueltig" }
+  if ($a.action -eq "defender-update" -and $t -ne "defender") { return "Ziel ungueltig" }
+  return $null
+}
+
+function New-SelfHealResult($id, [bool]$ok, [string]$detail) {
+  if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+  return [pscustomobject]@{ id = $id; ok = $ok; detail = $detail }
+}
+
+function Invoke-SelfHealAction($a) {
+  $why = Get-SelfHealActionError $a
+  if ($why) { return (New-SelfHealResult $(if ($a) { $a.id } else { $null }) $false "abgelehnt: $why") }
+  try {
+    if ($a.action -ceq "service-start") {
+      # Lokale Bremse wie bei Fernbefehlen: auf Domaenencontroller, Hyper-V und SQL startet der Agent keine
+      # Dienste - auch wenn das CRM es anweist (Fehler oder Missbrauch dort).
+      $risky = @($roles | Where-Object { $_ -and $RiskyRoles -contains $_ })
+      if ($risky.Count -gt 0) { return (New-SelfHealResult $a.id $false "abgelehnt: Serverrolle $($risky[0])") }
+      $s = Get-AgentService ([string]$a.target)
+      if (-not $s) { return (New-SelfHealResult $a.id $false "Dienst nicht gefunden") }
+      if ($s.State -eq "Running") { return (New-SelfHealResult $a.id $true "lief bereits") }
+      if ($s.StartMode -ne "Auto") { return (New-SelfHealResult $a.id $false "nicht mehr Autostart ($($s.StartMode))") }
+      Start-AgentService ([string]$s.Name)
+      $after = Get-AgentService ([string]$s.Name)
+      if ($after -and $after.State -eq "Running") { return (New-SelfHealResult $a.id $true "gestartet") }
+      return (New-SelfHealResult $a.id $false "startet nicht (Zustand $(if ($after) { $after.State } else { '?' }))")
+    }
+    Update-AgentDefender
+    return (New-SelfHealResult $a.id $true "Signaturen aktualisiert")
+  } catch {
+    return (New-SelfHealResult $a.id $false ("Fehler: " + [string]$_.Exception.Message))
+  }
+}
+
+# Ergebnisse an den Zustand anhaengen (hoechstens 20; gesendet und geleert mit dem naechsten Bericht).
+function Add-SelfHealResults($results) {
+  $all = @(@((Get-AgentState).selfHealResults) + @($results) | Where-Object { $_ } | Select-Object -Last 20)
+  Set-AgentStateValue "selfHealResults" $all
+}
+
+function Invoke-SelfHeal($list) {
+  $items = @($list | Where-Object { $_ } | Select-Object -First $SelfHealMaxPerRun)
+  if ($items.Count -eq 0) { return }
+  $off = Test-SelfHealLocallyOff
+  $results = @(foreach ($a in $items) {
+    if ($off) { New-SelfHealResult $a.id $false "am Geraet gesperrt" } else { Invoke-SelfHealAction $a }
+  })
+  Add-SelfHealResults $results
+}
+
 # "Problem melden" aus dem Symbol: Das Tray-Programm legt Meldungen als JSON in diesen Ordner (Benutzer duerfen
 # schreiben, nicht aendern); der Collector sendet sie mit dem Geraete-Token als Ticket ans CRM und legt eine
 # Quittung "<datei>.done" mit der Ticketnummer ab, die das Symbol anzeigt.
@@ -1887,11 +1977,14 @@ $payload = [pscustomobject]@{
   teamviewer       = $tvInfo
   # v21: Stand von RustDesk nach dem letzten Lauf { id, version, state, error } - nie ein Kennwort.
   rustdesk         = $rustdeskReport
+  # v25: Ergebnisse der Selbstheilung seit dem letzten Bericht [{ id, ok, detail }]
+  selfHealResults  = @((Get-AgentState).selfHealResults | Where-Object { $_ })
   agent            = [pscustomobject]@{
     path          = $PSScriptRoot
     dataDir       = $agentDirState
     commandsLocal = $(if (Test-CommandsLocallyOff) { "off" } else { "on" })
     rustdeskLocal = $(if (Safe { Test-RustDeskLocallyOff } $false) { "off" } else { "on" })
+    selfHealLocal = $(if (Safe { Test-SelfHealLocallyOff } $false) { "off" } else { "on" })
     networkScan   = [bool]$scanEnabled
   }
 } | ConvertTo-Json -Depth 7 -Compress
@@ -1947,4 +2040,14 @@ if ($resp -and $resp.PSObject.Properties["rustdesk"]) {
     Safe { Set-RustDeskStateValues @{ state = "error"; error = $rdErr } }
     Write-Warning $rdErr
   }
+}
+
+# Selbstheilung (v25): nur wenn die Antwort das Feld "selfHeal" hat (fehlt es, tut der Agent nichts). Eigener
+# try - Fehler aendern den Exitcode nicht (sonst nimmt das Self-Update eine neue Version zurueck).
+# Das Feld ist zugleich die Quittung: das CRM hat die mitgeschickten Ergebnisse gespeichert - erst dann leeren.
+# Fehlt es (Stoerung im CRM), bleiben sie stehen und gehen mit dem naechsten Bericht noch einmal raus (das CRM
+# traegt nur Laeufe ohne Ergebnis ein, doppelt schadet nicht).
+if ($resp -and $resp.PSObject.Properties["selfHeal"]) {
+  Safe { if (@((Get-AgentState).selfHealResults | Where-Object { $_ }).Count -gt 0) { Set-AgentStateValue "selfHealResults" @() } }
+  try { Invoke-SelfHeal $resp.selfHeal } catch { Write-Warning ("Selbstheilung: " + [string]$_.Exception.Message) }
 }
