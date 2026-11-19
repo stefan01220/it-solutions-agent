@@ -30,8 +30,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("IT-Solutions Agent")]
 [assembly: AssemblyCompany("IT-Solutions by Stefan Regenfelder")]
 [assembly: AssemblyCopyright("(c) 2026 Stefan Regenfelder, Villach - MIT-Lizenz")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 namespace ItSolutions.Agent
 {
@@ -372,6 +372,12 @@ namespace ItSolutions.Agent
 
     // Darstellung hell/dunkel. "auto" folgt Windows (Einstellung "App-Modus"), "light"/"dark" legt der Benutzer fest -
     // im Kopf des Fensters (Sonne/Mond) oder im Menue des Symbols. Gemerkt je Benutzer in der Registry.
+    // Anzeige der Collector-Version als "0.<Nummer>" (0.25 statt 25), wie im CRM. Intern bleibt die ganze Zahl.
+    static class Ver
+    {
+        public static string Label(int v) { return "0." + v; }
+    }
+
     static class Theme
     {
         const string KeyPath = "Software\\IT-Solutions\\Agent";
@@ -665,8 +671,8 @@ namespace ItSolutions.Agent
             }
             int nameH = TextH(nameFont), verH = TextH(verFont), rightW = Scale(90), top = (headH - nameH - verH) / 2;
             head.Controls.Add(new Label { Text = "Agent", Font = nameFont, ForeColor = Color.White, BackColor = Brand.Header, Location = new Point(w - x - tog - rightW, top), Size = new Size(rightW, nameH), TextAlign = ContentAlignment.TopRight, UseMnemonic = false });
-            var ver = new Label { Text = s.AgentVersion > 0 ? "Version " + s.AgentVersion : "nicht eingerichtet", Font = verFont, ForeColor = Brand.HeaderMuted, BackColor = Brand.Header, Location = new Point(w - x - tog - rightW, top + nameH), Size = new Size(rightW, verH), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
-            tips.SetToolTip(ver, "Skript v" + s.AgentVersion + " · Symbol " + TrayApp.RunningVersionText);
+            var ver = new Label { Text = s.AgentVersion > 0 ? "Version " + Ver.Label(s.AgentVersion) : "nicht eingerichtet", Font = verFont, ForeColor = Brand.HeaderMuted, BackColor = Brand.Header, Location = new Point(w - x - tog - rightW, top + nameH), Size = new Size(rightW, verH), TextAlign = ContentAlignment.TopRight, UseMnemonic = false };
+            tips.SetToolTip(ver, "Skript " + Ver.Label(s.AgentVersion) + " · Symbol " + TrayApp.RunningVersionText);
             head.Controls.Add(ver);
             Controls.Add(head);
             y = headH + Scale(14);
@@ -983,7 +989,7 @@ namespace ItSolutions.Agent
                 case Health.Error: state = "Keine Verbindung"; break;
                 default: state = "Noch nicht eingerichtet"; break;
             }
-            var t = "IT-Solutions Agent" + (s.AgentVersion > 0 ? " v" + s.AgentVersion : "") + "\n"
+            var t = "IT-Solutions Agent" + (s.AgentVersion > 0 ? " " + Ver.Label(s.AgentVersion) : "") + "\n"
                   + state + "\n"
                   + s.Hostname + (s.Ip != null ? " · " + s.Ip : "");
             return t.Length > 127 ? t.Substring(0, 127) : t;
@@ -1045,7 +1051,7 @@ namespace ItSolutions.Agent
                                 : "Update vorhanden, Start nicht möglich – kommt beim nächsten Lauf";
                             kind = started ? 0 : 2;
                         }
-                        else { msg = "Alles aktuell (v" + st.AgentVersion + ")"; kind = 1; }
+                        else { msg = "Alles aktuell (" + Ver.Label(st.AgentVersion) + ")"; kind = 1; }
                     }
                 }
                 catch (Exception ex) { msg = "Prüfung nicht möglich: " + ex.Message; kind = 2; }
