@@ -26,7 +26,14 @@ $ErrorActionPreference = "Stop"
 $CrmBase     = "https://managed.it-villach.at"
 # Oeffentlicher Schluessel zur Pruefung der Collector-Signatur (identisch mit dem im Collector).
 $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHCURTOYeD6Az/Udz8JavYAf7SQmISWfe28nVhzskliDyYyy23RiS9NpEnS0tqMXBNr+tKz29N4wOhTdyhqsIyAulxN9rK+VA+WyF9lNBmTI94OvUJ3qeebgrJpHThdVILVVhqQVwUjTJvq2ZQDoCZcofdGYVWowBRyCewoW9KMnDsoEGXy/1/nuxKRB4GicQMo4P5+HMWbNQFf+c5n+qGKE3N4TdPUHQOE38i25y5zgJ8e88Olqhla2cKfhU5wwJhZ5JgvR/R6BSt0QAxdXmkOLtfjH8SWIyHLdaUXRQyWPo4cb2bDaUsEbL3R7IapkqejvGwQJMsamoGU9xVUP0+Cj/UlpVYWQ1wSmFnIZS02LG7bpAIfkeUEhc/3/iu2nJ/PV2dROIHZ1rlxNBwcmWb0QnaYEYHd1IGHdVCMBpx2ggmgChphkbhhaGd3r84ZRt3SmIefwmx025R/CgSX/6Fvsqih</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+# Zweiter Schluessel (ab Collector v20, siehe collector.ps1).
+$SigningKeyBackupXml = '<RSAKeyValue><Modulus>7+5/Kc1CjYdIwYuR0rKP2u0vz21GwxbNOJWAUmoEfIZzjd8gYE/FcUiDtKxTOeQ6RnijhnDNrXwAp15iX7MZe/6k3IgO5O9y0KyYAtAYwyuZRv1FxKGgjjUF9LKoDyTom+onvkVbMJac8gb+KdYi6zHwwXRTpDFm6VIWvaofLfsr9GggMrazGFi0gBxWNIJdnhrRCGM9Qy7MHkg0kqB1ohggfzDH6kcUvOZ1/lhAE1DIACeklgROtI+4ZcklJG6c8bk+JPSGkljVo5R90AAhcDS4QbM2ctFz8yAS3h+ITrQ9oYuDinn9JDMg+zSqNnzV8Xur/r2PZDizxOxmpfla8eaOd9J75MJCGEc6CF9xBI4ssyVIRnfw/AMd1Wu7mn4THpllU3hNEKHvmUTCmfupL9V1vg4KxvPGuAqTJTD48wDjrtzL2iS2QcYEyvqVEZgWbkA+ma/qHuBvoqSJPz0s7MbjlAmd4W1/oZpBwC81Ip7rtUp3n0MSsQcp0UT81Pq9</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+# Daten (Token, Zustand, Protokoll): nur SYSTEM + Administratoren.
 $InstallDir  = "C:\ProgramData\IT-Solutions\Agent"
+# Programm (ab Collector v20): unter Program Files kann kein Benutzer etwas anlegen oder austauschen.
+# Unter ProgramData darf jeder Benutzer Ordner anlegen - wer "IT-Solutions" vor der Installation selbst
+# angelegt hat, koennte den Unterordner samt Skript ersetzen, und das Skript laeuft als SYSTEM.
+$CodeDir     = Join-Path (Join-Path $env:ProgramFiles "IT-Solutions") "Agent"
 $TaskName    = "IT-Solutions Asset-Collector"
 $LogFile     = Join-Path $InstallDir "setup.log"
 
@@ -121,6 +128,59 @@ function Test-AgentLockedAcl($acl) {
   return $true
 }
 
+# Aufgaben lesen/aendern mit Rueckfall auf schtasks.exe (v24). Auf manchen Geraeten ist die Aufgabenverwaltung
+# teilweise kaputt: Get-ScheduledTask bricht mit "Das System kann die angegebene Datei nicht finden" ab, schtasks
+# funktioniert (beobachtet am 12.11.2026). Der Umzug hat dort die Aufgaben nicht umgestellt, das alte Skript aber
+# geloescht - danach lief der Agent nicht mehr. Gelesen wird deshalb auf beiden Wegen; geloescht wird erst, wenn
+# die Aufgabe nachweislich auf den neuen Pfad zeigt.
+# schtasks.exe ueber eine Funktion aufrufen (Test-Collector.ps1 ersetzt sie durch ein Testdoppel)
+function Invoke-Schtasks { & (Join-Path $env:windir "System32\schtasks.exe") @args }
+function Get-AgentTaskXml([string]$Name) {
+  $out = Invoke-Schtasks /query /tn $Name /xml 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+  return ($out -join "`r`n")
+}
+# Argumente der ersten Aktion; $null, wenn es die Aufgabe nicht gibt.
+function Get-AgentTaskArguments([string]$Name) {
+  try {
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+    return [string]$t.Actions[0].Arguments
+  } catch {}
+  $xml = Get-AgentTaskXml $Name
+  if (-not $xml) { return $null }
+  $m = [regex]::Match($xml, '<Arguments>([^<]*)</Arguments>')
+  if (-not $m.Success) { return "" }
+  return [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
+}
+# Ersetzt in den Argumenten der Aufgabe $Old durch $New. Liefert $true, wenn etwas geaendert wurde; wirft, wenn die
+# Aufgabe danach nicht auf $New zeigt.
+function Set-AgentTaskPath([string]$Name, [string]$Old, [string]$New) {
+  $args0 = Get-AgentTaskArguments $Name
+  if ($null -eq $args0 -or $args0 -notmatch [regex]::Escape($Old)) { return $false }
+  $done = $false
+  try {
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+    $act = $t.Actions[0]
+    $act.Arguments = $act.Arguments -replace [regex]::Escape($Old), $New.Replace('$', '$$')
+    Set-ScheduledTask -TaskName $Name -Action $act -ErrorAction Stop | Out-Null
+    $done = $true
+  } catch {}
+  if (-not $done) {
+    $xml = Get-AgentTaskXml $Name
+    if (-not $xml) { throw "Aufgabe $Name nicht lesbar" }
+    $tmp = Join-Path $env:TEMP ("its-task-" + [guid]::NewGuid().ToString("N") + ".xml")
+    try {
+      [IO.File]::WriteAllText($tmp, $xml.Replace([System.Security.SecurityElement]::Escape($Old), [System.Security.SecurityElement]::Escape($New)).Replace($Old, $New), [Text.Encoding]::Unicode)
+      $null = Invoke-Schtasks /create /tn $Name /xml $tmp /f 2>&1
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+  $now = Get-AgentTaskArguments $Name
+  if ($null -eq $now -or $now -notmatch [regex]::Escape($New) -or $now -match [regex]::Escape($Old)) {
+    throw "Aufgabe $Name zeigt nach dem Umstellen nicht auf $New"
+  }
+  return $true
+}
+
 # Liefert $true, wenn es etwas umzuziehen gab. Wirft bei Fehlern, BEVOR am alten Ort etwas geloescht wird.
 function Move-AgentToSubdir {
   $legacyScript = Join-Path $AgentLegacyDir "collector.ps1"
@@ -132,15 +192,8 @@ function Move-AgentToSubdir {
     if ((Test-Path $src) -and -not (Test-Path $dst)) { Copy-Item -Path $src -Destination $dst }
   }
   $newScript = Join-Path $AgentDir "collector.ps1"
-  foreach ($name in "IT-Solutions Asset-Collector", "IT-Solutions Agent Poll") {
-    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-    if (-not $task) { continue }
-    $act = $task.Actions[0]
-    if ($act.Arguments -match [regex]::Escape($legacyScript)) {
-      $act.Arguments = $act.Arguments -replace [regex]::Escape($legacyScript), $newScript.Replace('$', '$$')
-      Set-ScheduledTask -TaskName $name -Action $act | Out-Null
-    }
-  }
+  # Wirft, wenn eine Aufgabe nicht umgestellt werden kann - dann bleibt am alten Ort alles liegen.
+  foreach ($name in "IT-Solutions Asset-Collector", "IT-Solutions Agent Poll") { [void](Set-AgentTaskPath $name $legacyScript $newScript) }
   foreach ($f in "agent-config.json", "collector.ps1", "collector.ps1.bak", "collector.ps1.new", "setup.log") {
     Remove-Item -Force -ErrorAction SilentlyContinue -Path (Join-Path $AgentLegacyDir $f)
   }
@@ -150,6 +203,25 @@ function Move-AgentToSubdir {
     (Get-Item $AgentLegacyDir).SetAccessControl($acl)   # nur DACL (Set-Acl will sonst auch die SACL schreiben)
   }
   return $true
+}
+
+# Verknuepfungen (Junction, Symlink) an den Agent-Ordnern ablehnen: ueber sie wuerde das Setup als
+# Administrator in ein fremdes Ziel schreiben.
+foreach ($pth in $AgentLegacyDir, $AgentDir, $CodeDir) {
+  $item = Get-Item -LiteralPath $pth -Force -ErrorAction SilentlyContinue
+  if ($item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    Fail "$pth ist eine Verknuepfung und kein normaler Ordner - Installation abgebrochen. Bitte den Ordner pruefen und entfernen."
+  }
+}
+# Hat ein Benutzer den Datenordner vorab angelegt, gehoert er ihm: Besitz an die Administratoren geben,
+# bevor die Rechte gesetzt werden (der Besitzer koennte sie sonst jederzeit wieder aendern).
+if (Test-Path -LiteralPath $AgentDir) {
+  $owner = $null
+  try { $owner = (Get-Item -LiteralPath $AgentDir -Force).GetAccessControl("Owner").GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch {}
+  if (-not ($owner -and ($AgentAdminSids -contains $owner))) {
+    & (Join-Path $env:windir "System32\icacls.exe") $AgentDir /setowner "*S-1-5-32-544" /T /C /Q 2>&1 | Out-Null
+    Write-Host "Hinweis: Der Agent-Ordner gehoerte nicht den Administratoren - Besitz wurde zurueckgesetzt." -ForegroundColor Yellow
+  }
 }
 
 # Vorhandene Installation (bis v18 direkt in C:\ProgramData\IT-Solutions) umziehen - Token bleibt erhalten.
@@ -207,17 +279,26 @@ Write-Host "      Kunde: $($resp.customerName)" -ForegroundColor Green
 Log "Enrollment ok ($($resp.customerName))"
 
 # --- 2. Dateien ablegen ---
-Write-Host "[2/4] Collector installieren nach $InstallDir ..." -ForegroundColor Cyan
+Write-Host "[2/4] Collector installieren nach $CodeDir ..." -ForegroundColor Cyan
 # Collector + Signatur laden und pruefen, bevor irgendetwas installiert wird.
 $wc = New-Object System.Net.WebClient
 $collBytes = $wc.DownloadData("$CrmBase/agent/collector.ps1")
 $sigText = ([System.Text.Encoding]::ASCII.GetString($wc.DownloadData("$CrmBase/agent/collector.ps1.sig"))).Trim()
-$rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
-$rsa.FromXmlString($SigningKeyXml)
-if (-not $rsa.VerifyData($collBytes, "SHA256", [Convert]::FromBase64String($sigText))) {
+$sigOk = $false
+foreach ($keyXml in $SigningKeyXml, $SigningKeyBackupXml) {
+  $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+  $rsa.FromXmlString($keyXml)
+  if ($rsa.VerifyData($collBytes, "SHA256", [Convert]::FromBase64String($sigText))) { $sigOk = $true }
+}
+if (-not $sigOk) {
   Fail "Signatur des Collectors ungueltig - Installation abgebrochen."
 }
-[System.IO.File]::WriteAllBytes((Join-Path $InstallDir "collector.ps1"), $collBytes)
+New-Item -ItemType Directory -Force -Path $CodeDir | Out-Null
+[System.IO.File]::WriteAllBytes((Join-Path $CodeDir "collector.ps1"), $collBytes)
+# Reste einer aelteren Installation im Datenordner entfernen (das Programm liegt jetzt unter Program Files).
+foreach ($f in "collector.ps1", "collector.ps1.bak", "collector.ps1.new") {
+  Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath (Join-Path $InstallDir $f)
+}
 
 @{
   token     = $resp.token
@@ -227,27 +308,30 @@ if (-not $rsa.VerifyData($collBytes, "SHA256", [Convert]::FromBase64String($sigT
 # --- 3. Scheduled Task ---
 Write-Host "[3/4] Scheduled Task einrichten..." -ForegroundColor Cyan
 $action  = New-ScheduledTaskAction -Execute "powershell.exe" `
-  -Argument "-NonInteractive -ExecutionPolicy Bypass -File `"$InstallDir\collector.ps1`""
+  -Argument "-NonInteractive -ExecutionPolicy Bypass -File `"$CodeDir\collector.ps1`""
 # RepetitionDuration: TimeSpan::MaxValue erzeugt P99999999D... - die Task-XML
 # lehnt das ab. Endliche, grosse Dauer (10 Jahre) = praktisch dauerhaft.
 $trigger1 = New-ScheduledTaskTrigger -Once -At (Get-Date) `
   -RepetitionInterval (New-TimeSpan -Hours 2) -RepetitionDuration (New-TimeSpan -Days 3650)
 $trigger2 = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-$settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd
+# Hoechstlaufzeit 1 Stunde (v24, siehe Set-MainTaskTimeLimit im Collector) statt der Windows-Vorgabe von 72 Stunden
+$settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd -ExecutionTimeLimit (New-TimeSpan -Hours 1)
 
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigger1, $trigger2) `
   -Principal $principal -Settings $settings `
   -Description "IT-Solutions Asset-Collector - sendet Server-Telemetrie ans CRM" | Out-Null
-if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) { Fail "Der geplante Task konnte nicht angelegt werden." }
+# Pruefen ueber Get-AgentTaskArguments (mit Rueckfall auf schtasks): auf Geraeten mit teilweise kaputter
+# Aufgabenverwaltung meldete Get-ScheduledTask hier "nicht angelegt", obwohl die Aufgabe da war.
+if ($null -eq (Get-AgentTaskArguments $TaskName)) { Fail "Der geplante Task konnte nicht angelegt werden." }
 Log "Task angelegt"
 
 # --- 4. Erster Scan + Kontrolle ---
 Write-Host "[4/4] Erster Scan..." -ForegroundColor Cyan
 $sent = $false
 try {
-  $out = (& powershell.exe -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $InstallDir "collector.ps1") 2>&1 | Out-String)
+  $out = (& powershell.exe -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $CodeDir "collector.ps1") 2>&1 | Out-String)
   Log ("Erster Scan: " + $out.Trim())
   if ($out -match "Report gesendet") { $sent = $true } else { Write-Host $out.Trim() -ForegroundColor Yellow }
 } catch {

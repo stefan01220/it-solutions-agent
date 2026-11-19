@@ -10,6 +10,7 @@ Der Quellcode ist offen, damit jeder Kunde nachsehen kann, was auf seinem Rechne
 - **Liest** Systemdaten: Betriebssystem und Patchstand, offene Updates, Festplatten und Speicherplatz, RAID/SMART (Linux), Virenschutz (ESET, Defender), Sicherung (Windows Server Backup, Veeam), gestoppte Dienste, installierte Programme, Firewall-, RDP- und SMB-Einstellungen.
 - **Meldet** diese Daten per HTTPS an das CRM. Jeder Rechner hat ein eigenes Token, das im CRM jederzeit widerrufen werden kann.
 - **Ändert nichts** am System, mit einer Ausnahme: Fernbefehle (Windows-Updates installieren, Programme aktualisieren, Neustart) führt er nur aus, wenn sie im CRM **für genau dieses Gerät freigegeben** wurden. Standard ist aus, und jede Auslösung wird protokolliert.
+- **Fernwartung als Ausweichweg (optional):** Schaltet IT-Solutions es im CRM für einen Kunden ein, installiert der Collector RustDesk (nur die freigegebene Version, Prüfung per SHA-256) und verbindet es mit dem eigenen Server von IT-Solutions; ausgeschaltet wird es wieder entfernt.
 - **Liest keine** Dokumente, Mails, Passwörter oder Browserdaten.
 
 ## Aufbau
@@ -22,7 +23,7 @@ Der Quellcode ist offen, damit jeder Kunde nachsehen kann, was auf seinem Rechne
 | `linux/collector.py` | Collector für Linux, Synology DSM und Raspberry Pi (Python 3, nur Standardbibliothek) |
 | `linux/install-linux.sh` | Installer für Linux und Synology |
 | `*.sig` | Signaturen der Collector-Dateien (siehe unten) |
-| `tray/` | Windows-Programm mit Symbol im Infobereich (in Arbeit) |
+| `tray/` | Windows-Programm mit Symbol im Infobereich: Zustand, Fernwartung starten, Problem melden |
 
 ## Installation
 

@@ -65,10 +65,11 @@ foreach ($c in $all) {
   if (-not $isSelf) { $reach = [bool](Test-WSMan -ComputerName $name -ErrorAction SilentlyContinue) }
   $installed = $false
   if ($isSelf) {
-    $installed = (Test-Path "C:\ProgramData\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\collector.ps1")     # lokal pruefen, kein WinRM noetig (Agent\ ab v19, davor direkt)
+    # lokal pruefen, kein WinRM noetig (Programm ab v20 unter Program Files, v19 in ProgramData\...\Agent, davor direkt)
+    $installed = (Test-Path "$env:ProgramFiles\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\collector.ps1")
   } elseif ($reach) {
     try {
-      $installed = [bool](Invoke-Command -ComputerName $name -ScriptBlock { (Test-Path "C:\ProgramData\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\collector.ps1") } -ErrorAction Stop)
+      $installed = [bool](Invoke-Command -ComputerName $name -ScriptBlock { (Test-Path "$env:ProgramFiles\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\Agent\collector.ps1") -or (Test-Path "C:\ProgramData\IT-Solutions\collector.ps1") } -ErrorAction Stop)
     } catch { $reach = $false }
   }
   $rows += [pscustomobject]@{

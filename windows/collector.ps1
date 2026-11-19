@@ -1,28 +1,64 @@
 # IT-Solutions Asset-Collector
-# collector-version: 19
+# collector-version: 24
 # Infrastruktur-Scan (nur lesend) -> POST an das CRM. Zusaetzlich fuehrt er die FESTEN Befehle
 # windows-update, winget-upgrade, rescan und reboot aus, wenn das CRM sie fuer dieses Geraet
-# freigegeben hat (Opt-in) und der Nutzer sie ausgeloest hat. Kein freies Skript, kein Fernzugriff.
+# freigegeben hat (Opt-in) und der Nutzer sie ausgeloest hat. Kein freies Skript.
+# Ab v21 richtet er RustDesk als Ausweichweg fuer die Fernwartung ein bzw. entfernt es wieder, wenn das CRM
+# es fuer diesen Kunden ein- bzw. ausschaltet (Abschnitt "RustDesk" unten, docs/plan-rustdesk.md).
+# Ab v22 kennt er das Kundenkennwort: ein Kennwort fuer alle Geraete eines Kunden, das das CRM vorgibt
+# (fixedPassword/passwordRev in der Antwort). Es wird lokal gesetzt, aber nie gespeichert oder zurueckgemeldet;
+# im Zustand steht nur seine Kennung (passwordRev). Ohne Kundenkennwort bleibt es beim eigenen Zufallskennwort.
+# Ab v23 meldet er zu jedem gestoppten Autostart-Dienst Ausloeser-Start, verzoegerten Start und Exit-Codes
+# (servicesDetail) - Grundlage der Selbstheilung (docs/plan-selbstheilung.md). Er heilt noch nichts.
 #
 # Wird von der Scheduled Task "IT-Solutions Asset-Collector" als SYSTEM
 # ausgefuehrt. Konfiguration liegt in agent-config.json daneben.
 #
-# Self-Update (signiert): holt bei jedem Lauf collector.ps1 + collector.ps1.sig
-# vom CRM und installiert die neue Version NUR, wenn die RSA-Signatur zum
-# eingebetteten oeffentlichen Schluessel passt, die Version groesser ist als die
-# laufende (kein Rollback) und das Skript fehlerfrei parst. Greift beim NAECHSTEN Lauf.
+# Ablageorte (ab v20):
+#   Programm:  C:\Program Files\IT-Solutions\Agent\collector.ps1   (nur Administratoren/SYSTEM schreiben)
+#   Daten:     C:\ProgramData\IT-Solutions\Agent\                   (Token, Zustand; nur Administratoren/SYSTEM)
+# Das Programm liegt bewusst NICHT mehr unter ProgramData: dort darf jeder Benutzer Ordner anlegen. Wer den
+# Ordner "IT-Solutions" vor der Installation selbst angelegt hat, ist dessen Besitzer und koennte den
+# Unterordner samt Skript austauschen - das Skript laeuft als SYSTEM.
+#
+# Self-Update (signiert): fragt das CRM, welche Version fuer dieses Geraet freigegeben ist, holt
+# collector.ps1 + collector.ps1.sig und installiert NUR, wenn die RSA-Signatur zum eingebetteten
+# oeffentlichen Schluessel passt, die Version groesser ist als die laufende (kein Downgrade), das Skript
+# fehlerfrei parst UND sein Selbsttest (-SelfTest) auf diesem Geraet durchlaeuft. Scheitert der erste echte
+# Lauf der neuen Version, stellt die alte sich selbst wieder her.
 #
 # Test ohne Senden:  powershell -ExecutionPolicy Bypass -File collector.ps1 -DryRun
+# Selbsttest:        collector.ps1 -SelfTest   (sammelt ohne zu senden und ohne etwas zu aendern; "SELFTEST-OK <version>")
 # Befehle abholen:   collector.ps1 -Poll   (Scheduled Task "IT-Solutions Agent Poll", alle 10 Min.)
+# Fernbefehle lokal sperren: leere Datei C:\ProgramData\IT-Solutions\Agent\commands.off anlegen. Sperrt ab v21
+# auch RustDesk (wird nicht installiert bzw. entfernt); nur RustDesk sperren: "rustdesk": false in agent-config.json.
 # Nur ASCII in dieser Datei (Windows PowerShell 5.1 liest sie ohne BOM als ANSI).
-param([switch]$DryRun, [switch]$Poll)
+param([switch]$DryRun, [switch]$Poll, [switch]$SelfTest)
+# Der Selbsttest ist ein DryRun ohne Update-Pruefung und ohne Netzwerk-Scan (siehe unten).
+if ($SelfTest) { $DryRun = $true }
 
 $ErrorActionPreference = "Stop"
 # TLS 1.2 erzwingen (Windows PowerShell 5.1 nutzt sonst veraltetes TLS).
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$CollectorVersion = 19
+$CollectorVersion = 24
 $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHCURTOYeD6Az/Udz8JavYAf7SQmISWfe28nVhzskliDyYyy23RiS9NpEnS0tqMXBNr+tKz29N4wOhTdyhqsIyAulxN9rK+VA+WyF9lNBmTI94OvUJ3qeebgrJpHThdVILVVhqQVwUjTJvq2ZQDoCZcofdGYVWowBRyCewoW9KMnDsoEGXy/1/nuxKRB4GicQMo4P5+HMWbNQFf+c5n+qGKE3N4TdPUHQOE38i25y5zgJ8e88Olqhla2cKfhU5wwJhZ5JgvR/R6BSt0QAxdXmkOLtfjH8SWIyHLdaUXRQyWPo4cb2bDaUsEbL3R7IapkqejvGwQJMsamoGU9xVUP0+Cj/UlpVYWQ1wSmFnIZS02LG7bpAIfkeUEhc/3/iu2nJ/PV2dROIHZ1rlxNBwcmWb0QnaYEYHd1IGHdVCMBpx2ggmgChphkbhhaGd3r84ZRt3SmIefwmx025R/CgSX/6Fvsqih</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+# Zweiter Schluessel (v20): sein privater Teil liegt getrennt vom ersten (Passwort-Manager, nicht auf dem
+# Arbeitsplatz). Geht der erste verloren oder muss er ersetzt werden, laesst sich mit dem zweiten weiter
+# signieren - ohne Neuinstallation auf jedem Geraet.
+$SigningKeyBackupXml = '<RSAKeyValue><Modulus>7+5/Kc1CjYdIwYuR0rKP2u0vz21GwxbNOJWAUmoEfIZzjd8gYE/FcUiDtKxTOeQ6RnijhnDNrXwAp15iX7MZe/6k3IgO5O9y0KyYAtAYwyuZRv1FxKGgjjUF9LKoDyTom+onvkVbMJac8gb+KdYi6zHwwXRTpDFm6VIWvaofLfsr9GggMrazGFi0gBxWNIJdnhrRCGM9Qy7MHkg0kqB1ohggfzDH6kcUvOZ1/lhAE1DIACeklgROtI+4ZcklJG6c8bk+JPSGkljVo5R90AAhcDS4QbM2ctFz8yAS3h+ITrQ9oYuDinn9JDMg+zSqNnzV8Xur/r2PZDizxOxmpfla8eaOd9J75MJCGEc6CF9xBI4ssyVIRnfw/AMd1Wu7mn4THpllU3hNEKHvmUTCmfupL9V1vg4KxvPGuAqTJTD48wDjrtzL2iS2QcYEyvqVEZgWbkA+ma/qHuBvoqSJPz0s7MbjlAmd4W1/oZpBwC81Ip7rtUp3n0MSsQcp0UT81Pq9</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+
+# Signatur gilt, wenn sie zu EINEM der beiden Schluessel passt (RSA, PKCS#1 v1.5, SHA-256).
+function Test-AgentSignature($bytes, $sigText) {
+  foreach ($keyXml in $SigningKeyXml, $SigningKeyBackupXml) {
+    try {
+      $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+      $rsa.FromXmlString($keyXml)
+      if ($rsa.VerifyData($bytes, "SHA256", [Convert]::FromBase64String($sigText))) { return $true }
+    } catch {}
+  }
+  return $false
+}
 
 # --- Eigener Unterordner C:\ProgramData\IT-Solutions\Agent (v19) -----------------
 # Nur der Agent-Ordner ist auf SYSTEM + Administratoren beschraenkt (Token). Den Elternordner nutzt der
@@ -33,6 +69,11 @@ $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHC
 $AgentLegacyDir = Join-Path $env:ProgramData "IT-Solutions"
 $AgentDir       = Join-Path $AgentLegacyDir "Agent"
 $AgentAdminSids = @("S-1-5-18", "S-1-5-32-544")   # SYSTEM, Administratoren (sprachunabhaengig)
+# Programmordner (v20): unter Program Files koennen Benutzer nichts anlegen oder austauschen.
+$CodeDir        = Join-Path (Join-Path $env:ProgramFiles "IT-Solutions") "Agent"
+# Nur an diese Hosts wird berichtet und nur von dort kommen Befehle und Updates. Eine untergeschobene
+# agent-config.json kann den Agent damit nicht auf einen fremden Server umlenken.
+$AllowedHosts   = @("crm.it-villach.at", "managed.it-villach.at")
 
 function Protect-AgentDir {
   New-Item -ItemType Directory -Force -Path $AgentDir | Out-Null
@@ -46,12 +87,107 @@ function Protect-AgentDir {
   (Get-Item $AgentDir).SetAccessControl($acl)
 }
 
+# Ist der Pfad eine Verknuepfung (Junction, Symlink)? Solche Ordner/Dateien fasst der Agent nicht an -
+# sonst liesse sich ein Schreibzugriff als SYSTEM auf ein beliebiges Ziel umlenken.
+function Test-ReparsePoint($path) {
+  $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+  if (-not $item) { return $false }
+  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Datenordner pruefen und noetigenfalls zuruecknehmen (v20). Liefert den Zustand fuer den Bericht:
+#   ok | owner-reset | acl-reset | owner-unfixed | acl-unfixed | reparse:<pfad>
+#  - Verknuepfung statt Ordner (auch am Elternordner oder an der Konfigurationsdatei): der Aufrufer bricht
+#    ab - ueber eine Verknuepfung wuerde SYSTEM in ein fremdes Ziel schreiben.
+#  - Besitzer nicht SYSTEM/Administratoren (Ordner wurde von einem Benutzer angelegt oder ausgetauscht):
+#    Besitz an die Administratoren, Rechte neu setzen. Was im Ordner liegt, kann dann ein Benutzer
+#    hineingelegt haben - das faengt die Host-Pruefung der Konfiguration ab ($AllowedHosts), und das
+#    Programm selbst liegt nicht mehr hier. Gelingt die Reparatur nicht, laeuft der Agent weiter und
+#    meldet es (ein stummer Agent waere der groessere Schaden).
+function Repair-AgentDirTrust {
+  foreach ($pth in $AgentLegacyDir, $AgentDir, (Join-Path $AgentDir "agent-config.json")) {
+    if (Test-ReparsePoint $pth) { return "reparse:$pth" }
+  }
+  if (-not (Test-Path -LiteralPath $AgentDir)) { return "ok" }
+  $getOwner = { try { (Get-Item -LiteralPath $AgentDir -Force).GetAccessControl("Owner").GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $null } }
+  $owner = & $getOwner
+  $acl = $null
+  try { $acl = (Get-Item -LiteralPath $AgentDir -Force).GetAccessControl("Access") } catch {}
+  $ownerOk = ($owner -and ($AgentAdminSids -contains $owner))
+  $aclOk = ($acl -and (Test-AgentLockedAcl $acl))
+  if ($ownerOk -and $aclOk) { return "ok" }
+  $state = "acl-reset"
+  if (-not $ownerOk) {
+    # icacls setzt die noetigen Privilegien selbst (SetOwner ueber .NET scheitert ohne SeRestorePrivilege).
+    $icacls = Join-Path $env:windir "System32\icacls.exe"
+    try { & $icacls $AgentDir /setowner "*S-1-5-32-544" /T /C /Q 2>&1 | Out-Null } catch {}
+    $owner = & $getOwner
+    if (-not ($owner -and ($AgentAdminSids -contains $owner))) { return "owner-unfixed" }
+    $state = "owner-reset"
+  }
+  try { Protect-AgentDir } catch { return "acl-unfixed" }
+  return $state
+}
+
 # Vom alten Agent gesperrt? = Vererbung aus und ausschliesslich SYSTEM/Administratoren eingetragen.
 function Test-AgentLockedAcl($acl) {
   if (-not $acl.AreAccessRulesProtected) { return $false }
   $rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
   if ($rules.Count -eq 0) { return $false }
   foreach ($r in $rules) { if ($AgentAdminSids -notcontains $r.IdentityReference.Value) { return $false } }
+  return $true
+}
+
+# Aufgaben lesen/aendern mit Rueckfall auf schtasks.exe (v24). Auf manchen Geraeten ist die Aufgabenverwaltung
+# teilweise kaputt: Get-ScheduledTask bricht mit "Das System kann die angegebene Datei nicht finden" ab, schtasks
+# funktioniert (beobachtet am 12.11.2026). Der Umzug hat dort die Aufgaben nicht umgestellt, das alte Skript aber
+# geloescht - danach lief der Agent nicht mehr. Gelesen wird deshalb auf beiden Wegen; geloescht wird erst, wenn
+# die Aufgabe nachweislich auf den neuen Pfad zeigt.
+# schtasks.exe ueber eine Funktion aufrufen (Test-Collector.ps1 ersetzt sie durch ein Testdoppel)
+function Invoke-Schtasks { & (Join-Path $env:windir "System32\schtasks.exe") @args }
+function Get-AgentTaskXml([string]$Name) {
+  $out = Invoke-Schtasks /query /tn $Name /xml 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+  return ($out -join "`r`n")
+}
+# Argumente der ersten Aktion; $null, wenn es die Aufgabe nicht gibt.
+function Get-AgentTaskArguments([string]$Name) {
+  try {
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+    return [string]$t.Actions[0].Arguments
+  } catch {}
+  $xml = Get-AgentTaskXml $Name
+  if (-not $xml) { return $null }
+  $m = [regex]::Match($xml, '<Arguments>([^<]*)</Arguments>')
+  if (-not $m.Success) { return "" }
+  return [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
+}
+# Ersetzt in den Argumenten der Aufgabe $Old durch $New. Liefert $true, wenn etwas geaendert wurde; wirft, wenn die
+# Aufgabe danach nicht auf $New zeigt.
+function Set-AgentTaskPath([string]$Name, [string]$Old, [string]$New) {
+  $args0 = Get-AgentTaskArguments $Name
+  if ($null -eq $args0 -or $args0 -notmatch [regex]::Escape($Old)) { return $false }
+  $done = $false
+  try {
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+    $act = $t.Actions[0]
+    $act.Arguments = $act.Arguments -replace [regex]::Escape($Old), $New.Replace('$', '$$')
+    Set-ScheduledTask -TaskName $Name -Action $act -ErrorAction Stop | Out-Null
+    $done = $true
+  } catch {}
+  if (-not $done) {
+    $xml = Get-AgentTaskXml $Name
+    if (-not $xml) { throw "Aufgabe $Name nicht lesbar" }
+    $tmp = Join-Path $env:TEMP ("its-task-" + [guid]::NewGuid().ToString("N") + ".xml")
+    try {
+      [IO.File]::WriteAllText($tmp, $xml.Replace([System.Security.SecurityElement]::Escape($Old), [System.Security.SecurityElement]::Escape($New)).Replace($Old, $New), [Text.Encoding]::Unicode)
+      $null = Invoke-Schtasks /create /tn $Name /xml $tmp /f 2>&1
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+  $now = Get-AgentTaskArguments $Name
+  if ($null -eq $now -or $now -notmatch [regex]::Escape($New) -or $now -match [regex]::Escape($Old)) {
+    throw "Aufgabe $Name zeigt nach dem Umstellen nicht auf $New"
+  }
   return $true
 }
 
@@ -66,15 +202,8 @@ function Move-AgentToSubdir {
     if ((Test-Path $src) -and -not (Test-Path $dst)) { Copy-Item -Path $src -Destination $dst }
   }
   $newScript = Join-Path $AgentDir "collector.ps1"
-  foreach ($name in "IT-Solutions Asset-Collector", "IT-Solutions Agent Poll") {
-    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-    if (-not $task) { continue }
-    $act = $task.Actions[0]
-    if ($act.Arguments -match [regex]::Escape($legacyScript)) {
-      $act.Arguments = $act.Arguments -replace [regex]::Escape($legacyScript), $newScript.Replace('$', '$$')
-      Set-ScheduledTask -TaskName $name -Action $act | Out-Null
-    }
-  }
+  # Wirft, wenn eine Aufgabe nicht umgestellt werden kann - dann bleibt am alten Ort alles liegen.
+  foreach ($name in "IT-Solutions Asset-Collector", "IT-Solutions Agent Poll") { [void](Set-AgentTaskPath $name $legacyScript $newScript) }
   foreach ($f in "agent-config.json", "collector.ps1", "collector.ps1.bak", "collector.ps1.new", "setup.log") {
     Remove-Item -Force -ErrorAction SilentlyContinue -Path (Join-Path $AgentLegacyDir $f)
   }
@@ -86,22 +215,90 @@ function Move-AgentToSubdir {
   return $true
 }
 
+# Programm nach Program Files umziehen (v20). Kopiert dieses Skript, stellt beide Aufgaben auf den neuen
+# Pfad und raeumt die alten Skriptdateien weg. Liefert $true, wenn umgezogen wurde. Wirft bei Fehlern,
+# BEVOR am alten Ort etwas geloescht wird - dann laeuft der Agent vom alten Ort weiter und versucht es
+# beim naechsten Lauf erneut.
+function Move-CodeToProgramFiles {
+  if ($PSScriptRoot -eq $CodeDir) { return $false }
+  $target = Join-Path $CodeDir "collector.ps1"
+  New-Item -ItemType Directory -Force -Path $CodeDir | Out-Null
+  if (Test-ReparsePoint $CodeDir) { throw "Programmordner ist eine Verknuepfung: $CodeDir" }
+  # Liegt am Ziel schon dieselbe oder eine NEUERE Version (ein frueherer Umzug ist halb gelungen, die Kopie
+  # dort hat sich inzwischen selbst aktualisiert), wird sie nicht ueberschrieben - sonst Rueckschritt.
+  $targetVersion = 0
+  if (Test-Path -LiteralPath $target) {
+    $head = [string](Get-Content -LiteralPath $target -TotalCount 5 -ErrorAction SilentlyContinue | Out-String)
+    if ($head -match '(?m)^# collector-version:\s*(\d+)') { $targetVersion = [int]$Matches[1] }
+  }
+  if ($targetVersion -lt $CollectorVersion) {
+    Copy-Item -LiteralPath $PSCommandPath -Destination $target -Force
+    $a = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
+    $b = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+    if ($a -ne $b) { throw "Kopie nach $target ist unvollstaendig" }
+  }
+  # Wirft, wenn eine Aufgabe nicht umgestellt werden kann - dann bleibt das Skript am alten Ort liegen.
+  foreach ($name in "IT-Solutions Asset-Collector", "IT-Solutions Agent Poll") { [void](Set-AgentTaskPath $name $PSCommandPath $target) }
+  # Erst jetzt am alten Ort aufraeumen - nur Skriptdateien, Konfiguration und Zustand bleiben im Datenordner.
+  if ($PSScriptRoot -eq $AgentDir -or $PSScriptRoot -eq $AgentLegacyDir) {
+    foreach ($f in "collector.ps1", "collector.ps1.bak", "collector.ps1.new") {
+      Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath (Join-Path $PSScriptRoot $f)
+    }
+  }
+  return $true
+}
+
+$agentDirState = "not-checked"
 if (-not $DryRun) {
   $moved = $false
   try { $moved = Move-AgentToSubdir } catch { Write-Warning "Umzug nach $AgentDir fehlgeschlagen: $($_.Exception.Message)" }
-  if ($moved -and $PSScriptRoot -eq $AgentLegacyDir) {
-    # Diese Instanz laeuft noch vom alten Ort: mit der Kopie im Agent-Ordner weitermachen.
-    $runArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $AgentDir "collector.ps1"))
+
+  # Datenordner pruefen, bevor Konfiguration und Token daraus gelesen werden.
+  try { $agentDirState = [string](Repair-AgentDirTrust) } catch { $agentDirState = "check-failed" }
+  if ($agentDirState -like "reparse:*") { Write-Error "Agent-Ordner ist eine Verknuepfung - Abbruch ($agentDirState)"; exit 1 }
+
+  $codeMoved = $false
+  try { $codeMoved = Move-CodeToProgramFiles } catch { Write-Warning "Umzug nach $CodeDir fehlgeschlagen: $($_.Exception.Message)" }
+  if ($codeMoved -or ($moved -and $PSScriptRoot -eq $AgentLegacyDir)) {
+    # Diese Instanz laeuft noch vom alten Ort: mit der Kopie am neuen Ort weitermachen.
+    $next = Join-Path $(if ($codeMoved) { $CodeDir } else { $AgentDir }) "collector.ps1"
+    $runArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $next)
     if ($Poll) { $runArgs += "-Poll" }
-    & powershell.exe @runArgs | Out-Null
-    exit 0
+    # Ausgabe durchreichen: das Setup wertet "Report gesendet" des ersten Laufs aus.
+    & powershell.exe @runArgs
+    exit $LASTEXITCODE
   }
 }
 
-$cfgPath = Join-Path $PSScriptRoot "agent-config.json"
+# Konfiguration und Token liegen im Datenordner. Faellt nur fuer den Uebergang auf den Skriptordner
+# zurueck (Umzug nach Program Files nicht gelungen, Skript laeuft noch am alten Ort).
+$cfgPath = Join-Path $AgentDir "agent-config.json"
+if (-not (Test-Path $cfgPath)) { $cfgPath = Join-Path $PSScriptRoot "agent-config.json" }
 if (-not (Test-Path $cfgPath)) { Write-Error "agent-config.json fehlt"; exit 1 }
 $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
 if (-not $cfg.token -or -not $cfg.reportUrl) { Write-Error "Config unvollstaendig"; exit 1 }
+
+# Nur https und nur die eigenen Hosts (siehe $AllowedHosts).
+$reportUri = $null
+try { $reportUri = [uri][string]$cfg.reportUrl } catch {}
+if (-not $reportUri -or $reportUri.Scheme -ne "https" -or ($AllowedHosts -notcontains $reportUri.Host) -or
+    $reportUri.AbsolutePath -ne "/api/agent/report") {
+  Write-Error "Config abgelehnt: reportUrl zeigt nicht auf das CRM"; exit 1
+}
+
+# Konfiguration schreiben (ein Ort fuer alle Aenderungen am Zustand in agent-config.json).
+function Save-AgentConfig { $cfg | ConvertTo-Json | Set-Content -Path $cfgPath -Encoding UTF8 }
+
+# Zustand des Agents (Befehlsgrenzen, abgelehnte Updates) - JSON im geschuetzten Datenordner.
+$StatePath = Join-Path $AgentDir "agent-state.json"
+function Get-AgentState {
+  try { return (Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return [pscustomobject]@{} }
+}
+function Set-AgentStateValue($name, $value) {
+  $st = Get-AgentState
+  if ($st.PSObject.Properties[$name]) { $st.$name = $value } else { $st | Add-Member -NotePropertyName $name -NotePropertyValue $value }
+  $st | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StatePath -Encoding UTF8
+}
 
 # Umzug auf den Agent-Host (2026-10-22): crm.it-villach.at -> managed.it-villach.at. Nur wenn der neue Host von hier
 # erreichbar ist (Kunden-Firewalls mit Freigabeliste); sonst bleibt es bei crm, das die Agent-Pfade weiter bedient.
@@ -111,7 +308,7 @@ if ($cfg.reportUrl -match '^https://crm\.it-villach\.at/') {
     $newUrl = $cfg.reportUrl -replace '^https://crm\.it-villach\.at/', 'https://managed.it-villach.at/'
     $null = Invoke-WebRequest -Uri ($newUrl -replace '/api/agent/report$', '/agent/collector.ps1.sig') -UseBasicParsing -TimeoutSec 15
     $cfg.reportUrl = $newUrl
-    $cfg | ConvertTo-Json | Set-Content -Path $cfgPath -Encoding UTF8
+    Save-AgentConfig
   } catch {}
 }
 
@@ -134,6 +331,27 @@ function Timed($name, $block, $default = $null) {
 function Test-PendingReboot {
   (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
   (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+}
+
+# v23: Details je gestopptem Auto-Dienst. Ausloeser-Start (Unterschluessel TriggerInfo) und verzoegerter
+# Start (DelayedAutostart = 1) aus der Registry, Exit-Codes aus Win32_Service ($exitCodes: Name -> @{ exitCode,
+# serviceExitCode }). Dienste mit Ausloeser stehen normal gestoppt und zaehlen im CRM nicht als Ausfall.
+# Hoechstens 40 Dienste; $regRoot nur fuer Tests.
+function Get-StoppedServiceDetails($names, $exitCodes, $regRoot = "HKLM:\SYSTEM\CurrentControlSet\Services") {
+  $out = New-Object System.Collections.ArrayList
+  foreach ($n in @($names | Where-Object { $_ } | Select-Object -First 40)) {
+    $key = Join-Path $regRoot ([string]$n)
+    $p = Safe { Get-ItemProperty -LiteralPath $key -ErrorAction Stop } $null
+    $e = if ($exitCodes -and $exitCodes.ContainsKey([string]$n)) { $exitCodes[[string]$n] } else { $null }
+    [void]$out.Add([pscustomobject]@{
+      name            = [string]$n
+      delayed         = [bool]($p -and $p.DelayedAutostart -eq 1)
+      trigger         = [bool](Safe { Test-Path -LiteralPath (Join-Path $key "TriggerInfo") } $false)
+      exitCode        = if ($e) { $e.exitCode } else { $null }
+      serviceExitCode = if ($e) { $e.serviceExitCode } else { $null }
+    })
+  }
+  return $out.ToArray()   # Aufrufer packen mit @() wieder ein
 }
 
 # Rollen (ueber Dienste erkannt)
@@ -255,8 +473,75 @@ function New-CmdResult($status, $summary, $details = $null) {
   return [pscustomobject]@{ status = $status; summary = $summary; details = $details }
 }
 
+# --- Lokale Bremse (v20) ----------------------------------------------------------------------------
+# Das CRM entscheidet, WAS laufen soll - das Geraet entscheidet, ob es das hier und jetzt zulaesst.
+# Beides ist unabhaengig vom CRM und wirkt auch, wenn dort etwas falsch laeuft oder missbraucht wird.
+#  - Lokale Sperre: "commands": false in agent-config.json ODER eine Datei commands.off im Datenordner
+#    (ein Administrator am Geraet kann sie jederzeit anlegen). Dann laeuft nur noch "rescan".
+#  - Grenzen je Befehl in einem gleitenden Zeitfenster. Ein Wartungsfenster braucht hoechstens zwei
+#    Neustarts (vor und nach den Updates); drei in zwoelf Stunden lassen das zu und stoppen eine Schleife.
+$CommandLimits = @{
+  'reboot'         = @{ max = 3; hours = 12; minGapMinutes = 10 }
+  'windows-update' = @{ max = 4; hours = 24; minGapMinutes = 0 }
+  'winget-upgrade' = @{ max = 4; hours = 24; minGapMinutes = 0 }
+}
+
+function Test-CommandsLocallyOff {
+  if ($cfg.PSObject.Properties["commands"] -and $cfg.commands -eq $false) { return $true }
+  return (Test-Path -LiteralPath (Join-Path $AgentDir "commands.off"))
+}
+
+# Zeitpunkte frueherer Laeufe dieses Befehls (UTC), nur die innerhalb des Fensters.
+function Get-CommandRuns($command, $hours) {
+  $st = Get-AgentState
+  $all = @()
+  if ($st.PSObject.Properties["commandRuns"] -and $st.commandRuns.PSObject.Properties[$command]) { $all = @($st.commandRuns.$command) }
+  $cut = (Get-Date).ToUniversalTime().AddHours(-$hours)
+  $out = @()
+  foreach ($t in $all) {
+    try {
+      $d = [datetime]::Parse([string]$t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+      if ($d -gt $cut) { $out += $d }
+    } catch {}
+  }
+  return $out
+}
+
+# Liefert $null, wenn die Grenze den Befehl zulaesst, sonst den Ablehnungsgrund.
+function Get-CommandLimitRefusal($command) {
+  $lim = $CommandLimits[$command]
+  if (-not $lim) { return $null }
+  $runs = @(Get-CommandRuns $command $lim.hours)
+  if ($runs.Count -ge $lim.max) { return "Lokale Grenze erreicht: hoechstens $($lim.max) x $command in $($lim.hours) Stunden." }
+  if ($lim.minGapMinutes -gt 0 -and $runs.Count -gt 0) {
+    $last = ($runs | Sort-Object | Select-Object -Last 1)
+    if (((Get-Date).ToUniversalTime() - $last).TotalMinutes -lt $lim.minGapMinutes) {
+      return "Lokale Grenze: zwischen zwei $command muessen $($lim.minGapMinutes) Minuten liegen."
+    }
+  }
+  return $null
+}
+
+# Lauf vermerken - VOR der Ausfuehrung, damit auch ein abgebrochener Lauf zaehlt.
+function Add-CommandRun($command) {
+  $lim = $CommandLimits[$command]
+  if (-not $lim) { return }
+  $keep = @(Get-CommandRuns $command $lim.hours | ForEach-Object { $_.ToString("o") })
+  $keep += (Get-Date).ToUniversalTime().ToString("o")
+  $st = Get-AgentState
+  $runs = [pscustomobject]@{}
+  if ($st.PSObject.Properties["commandRuns"]) { $runs = $st.commandRuns }
+  if ($runs.PSObject.Properties[$command]) { $runs.$command = $keep } else { $runs | Add-Member -NotePropertyName $command -NotePropertyValue $keep }
+  Set-AgentStateValue "commandRuns" $runs
+}
+
 # Liefert $null, wenn der Befehl laufen darf, sonst den Ablehnungsgrund.
 function Get-CommandRefusal($command, $p) {
+  if ($command -ne 'rescan') {
+    if (Test-CommandsLocallyOff) { return "Fernbefehle sind auf diesem Geraet lokal gesperrt." }
+    $limited = Get-CommandLimitRefusal $command
+    if ($limited) { return $limited }
+  }
   $osCaption = [string](Get-CimInstance Win32_OperatingSystem).Caption
   $isServer = ($osCaption -match 'Server')
   $myRoles = @(Safe { Get-Roles } @())
@@ -361,6 +646,9 @@ function Invoke-WingetUpgradeAll($whatIf = $false) {
     try {
       $proc = Start-Process -FilePath $exe -PassThru -NoNewWindow -RedirectStandardOutput $tmp -ArgumentList @(
         'upgrade', '--id', $u.id, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+      # Handle sofort holen: ohne das liefert Start-Process -PassThru nach dem Ende keinen ExitCode (leer statt 0),
+      # und jeder Lauf zaehlte als fehlgeschlagen.
+      $null = $proc.Handle
       if (-not $proc.WaitForExit(900000)) { try { $proc.Kill() } catch {}; $failed += "$($u.id) (Zeitueberschreitung)"; continue }
       if ($proc.ExitCode -eq 0) { $upgraded += $u.id } else { $failed += "$($u.id) (Code $($proc.ExitCode))" }
     } finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
@@ -372,6 +660,8 @@ function Invoke-WingetUpgradeAll($whatIf = $false) {
 function Invoke-AgentCommand($command, $p) {
   $why = Get-CommandRefusal $command $p
   if ($why) { return New-CmdResult "refused" $why $null }
+  # Kann der Lauf nicht vermerkt werden, laeuft der Befehl nicht - sonst waere die Grenze wirkungslos.
+  try { Add-CommandRun $command } catch { return New-CmdResult "refused" "Lokaler Zustand nicht schreibbar - Befehl nicht ausgefuehrt." $null }
   switch ($command) {
     'rescan' { return New-CmdResult "done" "Neu eingelesen." $null }   # der Bericht folgt direkt nach dem Befehl
     'windows-update' { return Invoke-WindowsUpdateInstall $false $p }
@@ -411,6 +701,34 @@ function Set-MainTaskInterval($taskName = "IT-Solutions Asset-Collector", $inter
     if ($tr.Repetition -and $tr.Repetition.Interval -and $tr.Repetition.Interval -ne $interval) { $tr.Repetition.Interval = $interval; $changed = $true }
   }
   if ($changed) { $task | Set-ScheduledTask | Out-Null }
+}
+
+# Hoechstlaufzeit des Haupt-Tasks auf 1 Stunde (v24). Ohne Angabe gilt die Windows-Vorgabe von 72 Stunden: Ein
+# haengender Lauf blockierte damit drei Tage lang jeden weiteren (MultipleInstances IgnoreNew) - so am 12.11.2026
+# auf zwei Servern nach der RustDesk-Installation. Ein normaler Lauf braucht Minuten; Befehle
+# (Windows-Update, winget) laufen im Poll-Task mit eigener Grenze.
+$MainTaskTimeLimit = "PT1H"
+function Set-MainTaskTimeLimit($taskName = "IT-Solutions Asset-Collector", $limit = $MainTaskTimeLimit) {
+  try {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    if ($task.Settings.ExecutionTimeLimit -eq $limit) { return $false }
+    $task.Settings.ExecutionTimeLimit = $limit
+    $task | Set-ScheduledTask -ErrorAction Stop | Out-Null
+    return $true
+  } catch {}
+  # Rueckfall schtasks (Aufgabenverwaltung teilweise kaputt, siehe Get-AgentTaskXml)
+  $xml = Get-AgentTaskXml $taskName
+  if (-not $xml) { return $false }
+  $m = [regex]::Match($xml, '<ExecutionTimeLimit>([^<]*)</ExecutionTimeLimit>')
+  if ($m.Success -and $m.Groups[1].Value -eq $limit) { return $false }
+  $new = if ($m.Success) { $xml.Replace($m.Value, "<ExecutionTimeLimit>$limit</ExecutionTimeLimit>") }
+         else { $xml -replace '</Settings>', "  <ExecutionTimeLimit>$limit</ExecutionTimeLimit>`r`n  </Settings>" }
+  $tmp = Join-Path $env:TEMP ("its-task-" + [guid]::NewGuid().ToString("N") + ".xml")
+  try {
+    [IO.File]::WriteAllText($tmp, $new, [Text.Encoding]::Unicode)
+    $null = Invoke-Schtasks /create /tn $taskName /xml $tmp /f 2>&1
+  } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  return $true
 }
 
 # Angemeldete Benutzer duerfen den Collector-Task STARTEN (Tray: "Jetzt melden"), aber nicht aendern.
@@ -479,9 +797,7 @@ function Install-Tray {
   $result = "aktuell"
   if ($sigText -ne $have -or -not (Test-Path $exe)) {
     $bytes = $wc.DownloadData("$base/agent/IT-Solutions-Agent.exe")
-    $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
-    $rsa.FromXmlString($SigningKeyXml)
-    if (-not $rsa.VerifyData($bytes, "SHA256", [Convert]::FromBase64String($sigText))) { return "Signatur ungueltig - nicht installiert" }
+    if (-not (Test-AgentSignature $bytes $sigText)) { return "Signatur ungueltig - nicht installiert" }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     # Laufende Instanzen sperren die Datei: umbenennen geht trotzdem, die neue Version gilt ab der naechsten Anmeldung.
     if (Test-Path $exe) {
@@ -508,6 +824,499 @@ function Get-TeamViewerInfo {
     if ($p -and $p.ClientID) { return [pscustomobject]@{ id = [string]$p.ClientID; version = ([string]$p.Version).Trim() } }
   }
   return $null
+}
+
+# --- RustDesk als Ausweichweg fuer die Fernwartung (v21) --------------------------------------------
+# Plan: docs/plan-rustdesk.md; Schnittstelle: docs/asset-collector.md, Abschnitt "RustDesk". Das CRM sagt in
+# der Antwort auf den Bericht (Feld "rustdesk"), ob RustDesk an sein soll, womit und ob ein neues Kennwort
+# faellig ist. Der Agent setzt das nach dem Bericht um und meldet den Stand im NAECHSTEN Bericht.
+#  - Feld fehlt (CRM-Stoerung, aelteres CRM): nichts aendern - eine Stoerung darf den Ausweichweg nicht abbauen.
+#  - EXE nur von downloadUrl: https, Host aus $AllowedHosts, fester Pfad der freigegebenen Version, SHA-256
+#    muss passen. Hoechstens ein Installationsversuch je $RustDeskInstallGapHours Stunden (kaputter Download
+#    soll keine Schleife werden).
+#  - Lokale Sperre: commands.off, "commands": false oder "rustdesk": false in agent-config.json. RustDesk ist
+#    ein Fernzugriff - wer am Geraet die Fernbefehle sperrt, will auch keinen Fernzugriff von IT-Solutions.
+#    Dann wird nichts installiert und eine eigene Installation entfernt.
+#  - Entfernt wird nur eine Installation, die der Agent selbst angelegt hat (oder die schon auf den eigenen
+#    Server zeigt, z.B. vom Handtest). Eine RustDesk-Installation des Kunden bleibt unberuehrt.
+#  - Kennwort: lokal erzeugt, geht nur an "rustdesk.exe --password" und an /api/agent/rustdesk/password.
+#    Nie in Datei, Ausgabe, Zustand oder Fehlertext.
+#  - Kundenkennwort (v22): kommt als fixedPassword mit passwordRev vom CRM, geht nur an "rustdesk.exe --password".
+#    Wird NICHT an das CRM gemeldet und nicht gespeichert; im Zustand und im Bericht steht nur passwordRev.
+#  - Kein Desktop (Server Core): nichts installieren, "no-desktop" melden.
+$RustDeskExe             = Join-Path $env:ProgramFiles "RustDesk\rustdesk.exe"
+$RustDeskServiceName     = "RustDesk"
+$RustDeskProfileDir      = Join-Path $env:windir "ServiceProfiles\LocalService\AppData\Roaming\RustDesk"
+$RustDeskConfigDir       = Join-Path $RustDeskProfileDir "config"
+$RustDeskInstallGapHours = 6
+# Ohne verwechselbare Zeichen (0/O, 1/l/I); passt zur Pruefung im CRM (16-64 Zeichen A-Z a-z 0-9).
+$RustDeskPasswordChars   = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+# Kundenkennwort (v22): dieselbe Regel wie im CRM (lib/rustdesk-rule.ts RUSTDESK_CUSTOMER_PASSWORD_RE) - 8-64
+# Zeichen, keine Leerzeichen, Anfuehrungszeichen, Backslash, ^ oder Backtick (geht ueber Start-Process auf die
+# Kommandozeile). Kennung: 12 Hex-Zeichen (RUSTDESK_PASSWORD_REV_RE).
+$RustDeskFixedPasswordPattern = '^[A-Za-z0-9!#$%&*+,\-./:;=?@_~]{8,64}$'
+$RustDeskPasswordRevPattern   = '^[0-9a-f]{12}$'
+
+function Test-RustDeskLocallyOff {
+  if ($cfg.PSObject.Properties["rustdesk"] -and $cfg.rustdesk -eq $false) { return $true }
+  return (Test-CommandsLocallyOff)
+}
+
+# Desktop vorhanden? Server Core hat weder Explorer noch eine Sitzung, in der RustDesk etwas zeigen koennte.
+function Test-HasDesktop {
+  $t = $null
+  try { $t = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).InstallationType } catch {}
+  if ($t -match 'Server\s*Core') { return $false }
+  return (Test-Path (Join-Path $env:windir "explorer.exe"))
+}
+
+# Installierte Version ($null = nicht installiert, "unknown" = Programm da, Version nicht lesbar).
+function Get-RustDeskInstalledVersion {
+  if (-not (Test-Path -LiteralPath $RustDeskExe)) { return $null }
+  $v = $null
+  foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+    $hit = Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { [string]$_.DisplayName -eq 'RustDesk' } | Select-Object -First 1
+    if ($hit -and $hit.DisplayVersion) { $v = [string]$hit.DisplayVersion; break }
+  }
+  if (-not $v) { try { $v = [string](Get-Item -LiteralPath $RustDeskExe).VersionInfo.ProductVersion } catch {} }
+  if ($v -match '^\s*v?(\d{1,3}\.\d{1,3}\.\d{1,3}(?:-\d{1,3})?)') { return $Matches[1] }
+  return "unknown"
+}
+
+# Download-Adresse pruefen (gleiche Regel wie fuer Updates). $null = in Ordnung, sonst der Grund.
+function Get-RustDeskUrlError($url, $version) {
+  $u = $null
+  try { $u = [uri][string]$url } catch {}
+  if (-not $u -or -not $u.IsAbsoluteUri) { return "Download-Adresse ungueltig" }
+  if ($u.Scheme -ne "https") { return "Download nur ueber https" }
+  if ($AllowedHosts -notcontains $u.Host) { return "Download-Host nicht erlaubt: $($u.Host)" }
+  if (-not $u.IsDefaultPort -or $u.UserInfo -or $u.Query -or $u.Fragment) { return "Download-Adresse ungueltig" }
+  if ($u.AbsolutePath -ne "/agent/rustdesk/rustdesk-$version-x86_64.exe") { return "Download-Pfad passt nicht zur freigegebenen Version" }
+  return $null
+}
+
+# Anweisung des CRM pruefen, bevor irgendetwas davon verwendet wird. Die Werte landen in einer
+# Konfigurationsdatei und auf einer Kommandozeile - darum nur eng umrissene Zeichen.
+function Get-RustDeskInstructionError($rd) {
+  if ([string]$rd.version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}(-\d{1,3})?$') { return "Version ungueltig" }
+  if ([string]$rd.sha256 -notmatch '^[0-9A-Fa-f]{64}$') { return "SHA-256 ungueltig" }
+  if ([string]$rd.server -notmatch '^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$') { return "Server-Adresse ungueltig" }
+  if ([string]$rd.key -cnotmatch '^[A-Za-z0-9+/]{43}=$') { return "Schluessel ungueltig" }
+  $wl = @($rd.whitelist | Where-Object { $_ })
+  if ($wl.Count -lt 1 -or $wl.Count -gt 20) { return "Liste erlaubter Absender leer oder zu lang" }
+  foreach ($w in $wl) { if ([string]$w -notmatch '^[0-9A-Fa-f:.]{2,45}(/\d{1,3})?$') { return "erlaubte Absender-Adresse ungueltig" } }
+  # Kundenkennwort (v22): nur mit gueltiger Kennung, nur erlaubte Zeichen. Der Fehlertext nennt das Kennwort nie.
+  $hasRev = $rd.PSObject.Properties["passwordRev"] -and $null -ne $rd.passwordRev
+  if ($hasRev -and [string]$rd.passwordRev -cnotmatch $RustDeskPasswordRevPattern) { return "Kennung des Kundenkennworts ungueltig" }
+  if ($rd.PSObject.Properties["fixedPassword"] -and $null -ne $rd.fixedPassword) {
+    if ([string]$rd.fixedPassword -cnotmatch $RustDeskFixedPasswordPattern) { return "Kundenkennwort ungueltig" }
+    if (-not $hasRev) { return "Kundenkennwort ohne Kennung" }
+  }
+  return (Get-RustDeskUrlError $rd.downloadUrl ([string]$rd.version))
+}
+
+function Test-RustDeskFileHash($path, $sha256) {
+  try { return ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -eq ([string]$sha256).ToLowerInvariant()) } catch { return $false }
+}
+
+# Kryptografisch zufaellig, gleichverteilt (Bytes oberhalb des letzten vollen Durchgangs werden verworfen).
+function New-RustDeskPassword($length = 24) {
+  $chars = $RustDeskPasswordChars.ToCharArray()
+  $limit = 256 - (256 % $chars.Length)
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  $sb = New-Object System.Text.StringBuilder
+  $buf = New-Object byte[] 64
+  try {
+    while ($sb.Length -lt $length) {
+      $rng.GetBytes($buf)
+      foreach ($b in $buf) { if ($b -lt $limit -and $sb.Length -lt $length) { [void]$sb.Append($chars[$b % $chars.Length]) } }
+    }
+  } finally { $rng.Dispose() }
+  return $sb.ToString()
+}
+
+# Zustand fuer den naechsten Bericht (agent-state.json, Feld "rustdesk"). Nur diese Felder - ein Kennwort
+# kann hier gar nicht landen.
+function Get-RustDeskState {
+  $st = Get-AgentState
+  if ($st.PSObject.Properties["rustdesk"]) { return $st.rustdesk }
+  return $null
+}
+function Set-RustDeskStateValues([hashtable]$values) {
+  $cur = Get-RustDeskState
+  $o = [ordered]@{ id = $null; version = $null; state = $null; error = $null; managed = $false; installAttemptAt = $null; passwordRev = $null; at = $null }
+  if ($cur) { foreach ($k in @($o.Keys)) { if ($cur.PSObject.Properties[$k]) { $o[$k] = $cur.$k } } }
+  foreach ($k in $values.Keys) { if ($o.Contains($k)) { $o[$k] = $values[$k] } }
+  $o["at"] = (Get-Date).ToUniversalTime().ToString("o")
+  Set-AgentStateValue "rustdesk" ([pscustomobject]$o)
+}
+
+# Block "rustdesk" fuer den Bericht: { id, version, state, error, passwordRev } oder $null (noch nie etwas zu tun
+# gehabt). passwordRev (v22) = Kennung des gesetzten Kundenkennworts, $null = eigenes Kennwort des Geraets.
+function Get-RustDeskReport {
+  $s = Get-RustDeskState
+  if (-not $s -or -not $s.state) { return $null }
+  $err = $null
+  if ($s.error) { $err = [string]$s.error; if ($err.Length -gt 300) { $err = $err.Substring(0, 300) } }
+  $ver = $null
+  if ($s.version -and [string]$s.version -ne "unknown") { $ver = [string]$s.version }
+  $rev = $null
+  if ($s.PSObject.Properties["passwordRev"] -and [string]$s.passwordRev -cmatch $RustDeskPasswordRevPattern) { $rev = [string]$s.passwordRev }
+  return [pscustomobject]@{ id = $(if ($s.id) { [string]$s.id } else { $null }); version = $ver; state = [string]$s.state; error = $err; passwordRev = $rev }
+}
+
+# Reine Entscheidung, ohne etwas zu aendern (Test: agent-next/test/Test-Collector.ps1).
+# $ctx: hasDesktop, localOff, installedVersion ($null = nicht installiert), managed (vom Agent installiert),
+#       ourServer (Installation zeigt schon auf den Server aus der Anweisung), lastAttempt (UTC oder $null), lastError
+# Ergebnis: action (none | remove | install | configure), state und error fuer den Bericht
+# (state $null = Zustand nicht aendern).
+function Get-RustDeskAction($rd, $ctx) {
+  $res = { param($a, $s, $e) [pscustomobject]@{ action = $a; state = $s; error = $e } }
+  $installed = [bool]$ctx.installedVersion
+  $mine = $installed -and ($ctx.managed -or $ctx.ourServer)
+  if ($null -eq $rd) { return & $res "none" $null $null }
+  if ($rd.enabled -ne $true) {
+    if ($mine) { return & $res "remove" "removed" $null }
+    if ($installed) { return & $res "none" "not-installed" "RustDesk des Kunden (nicht von IT-Solutions) vorhanden - nicht angefasst" }
+    return & $res "none" "not-installed" $null
+  }
+  if ($ctx.localOff) {
+    $why = "Am Geraet lokal gesperrt (commands.off bzw. agent-config.json) - RustDesk wird nicht installiert"
+    if ($mine) { return & $res "remove" "removed" $why }
+    return & $res "none" "not-installed" $why
+  }
+  if (-not $ctx.hasDesktop) { return & $res "none" "no-desktop" $null }
+  $bad = Get-RustDeskInstructionError $rd
+  if ($bad) { return & $res "none" "error" "Anweisung des CRM abgelehnt: $bad" }
+  if ($installed -and -not $mine) { return & $res "none" "error" "RustDesk des Kunden (anderer Server) vorhanden - nicht uebernommen" }
+  if (-not $installed -or $ctx.installedVersion -ne [string]$rd.version) {
+    if ($ctx.lastAttempt -and ((Get-Date).ToUniversalTime() - $ctx.lastAttempt).TotalHours -lt $RustDeskInstallGapHours) {
+      $next = "naechster Versuch fruehestens $RustDeskInstallGapHours Stunden nach dem letzten"
+      if ($installed) { return & $res "configure" "installed" "Update auf $($rd.version) wartet ($next)" }
+      $last = $(if ($ctx.lastError) { [string]$ctx.lastError + " - " } else { "" })
+      return & $res "none" "error" ($last + $next)
+    }
+    return & $res "install" "installing" $null
+  }
+  return & $res "configure" "installed" $null
+}
+
+# --- RustDesk2.toml (Einstellungen des Dienstes) -----------------------------------------------------
+# Wert einer Option aus dem Abschnitt [options] ($null = nicht gesetzt).
+function Get-RustDeskTomlOption([string]$text, $key) {
+  $inOpt = $false
+  foreach ($l in ($text -split "\r?\n")) {
+    if ($l -match '^\s*\[([^\]]*)\]') { $inOpt = ($Matches[1].Trim() -eq 'options'); continue }
+    if ($inOpt -and $l -match ('^\s*' + [regex]::Escape($key) + '\s*=\s*([''"])(.*)\1\s*$')) { return $Matches[2] }
+  }
+  return $null
+}
+
+# Optionen im Abschnitt [options] setzen, alles andere (Zeilen ausserhalb, fremde Optionen) bleibt stehen.
+# Die Werte sind vorher geprueft (Get-RustDeskInstructionError) und enthalten keine Anfuehrungszeichen.
+function Update-RustDeskToml([string]$text, $options) {
+  $lines = New-Object System.Collections.ArrayList
+  if ($text) { foreach ($l in ($text -split "\r?\n")) { [void]$lines.Add($l) } }
+  $start = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -eq '[options]') { $start = $i; break } }
+  if ($start -lt 0) {
+    while ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim() -eq '') { $lines.RemoveAt($lines.Count - 1) }
+    if ($lines.Count -gt 0) { [void]$lines.Add('') }
+    [void]$lines.Add('[options]')
+    $start = $lines.Count - 1
+  }
+  $end = $lines.Count
+  for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*\[') { $end = $i; break } }
+  $done = @{}
+  for ($i = $start + 1; $i -lt $end; $i++) {
+    if ($lines[$i] -match '^\s*([A-Za-z0-9_-]+)\s*=') {
+      $k = $Matches[1]
+      if ($options.Contains($k)) { $lines[$i] = "$k = '$($options[$k])'"; $done[$k] = $true }
+    }
+  }
+  $at = $end
+  while ($at -gt $start + 1 -and $lines[$at - 1].Trim() -eq '') { $at-- }
+  foreach ($k in $options.Keys) {
+    if (-not $done[$k]) { $lines.Insert($at, "$k = '$($options[$k])'"); $at++ }
+  }
+  return ((($lines -join "`n").TrimEnd()) + "`n")
+}
+
+# Soll-Einstellungen aus der Anweisung: eigener Server (Weiterleitung ueber denselben Rechner, Standardport),
+# Schluessel, erlaubte Absender (Leitplanke 9), Verbinden nur mit festem Kennwort, ohne Klick-Bestaetigung.
+function Get-RustDeskWantedOptions($rd) {
+  $hostOnly = ([string]$rd.server -split ':')[0]
+  return [ordered]@{
+    'custom-rendezvous-server' = [string]$rd.server
+    'relay-server'             = $hostOnly
+    'key'                      = [string]$rd.key
+    'verification-method'      = 'use-permanent-password'
+    'approve-mode'             = 'password'
+    'whitelist'                = (@($rd.whitelist | Where-Object { $_ } | ForEach-Object { [string]$_ }) -join ',')
+  }
+}
+
+# Prozesse genau dieser Installation (nicht etwa ein portables RustDesk des Benutzers).
+function Stop-RustDeskProcesses {
+  Get-Process -Name rustdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $RustDeskExe } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+# EINZIGE Stelle, die die Einstellungen von RustDesk setzt (Server, Schluessel, erlaubte Absender,
+# Kennwort-Modus). Stand: Datei RustDesk2.toml des Dienstes, wie im Handtest (agent-next/test/rustdesk/).
+# Zeigt der Handtest (Stufe 0), dass RustDesk die Datei beim Start verwirft, wird NUR diese Funktion
+# umgestellt - z.B. auf "rustdesk.exe --config $rd.config" plus "--option <name> <wert>".
+# Schreibt nur, wenn ein Wert abweicht, und startet den Dienst dann neu. Liefert "unchanged" oder "changed".
+function Set-RustDeskSettings($rd) {
+  $file = Join-Path $RustDeskConfigDir "RustDesk2.toml"
+  $want = Get-RustDeskWantedOptions $rd
+  $old = ""
+  if (Test-Path -LiteralPath $file) { $old = [System.IO.File]::ReadAllText($file) }
+  $same = $true
+  foreach ($k in $want.Keys) { if ((Get-RustDeskTomlOption $old $k) -cne $want[$k]) { $same = $false; break } }
+  if ($same) { return "unchanged" }
+  foreach ($p in $RustDeskProfileDir, $RustDeskConfigDir, $file) {
+    if (Test-ReparsePoint $p) { throw "RustDesk-Einstellungen: $p ist eine Verknuepfung" }
+  }
+  # Dienst und Programm zuerst beenden - RustDesk schreibt die Datei beim Beenden sonst mit dem alten Stand.
+  Stop-Service -Name $RustDeskServiceName -Force -ErrorAction SilentlyContinue
+  Stop-RustDeskProcesses
+  New-Item -ItemType Directory -Force -Path $RustDeskConfigDir | Out-Null
+  $new = Update-RustDeskToml $old $want
+  [System.IO.File]::WriteAllText("$file.tmp", $new, (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath "$file.tmp" -Destination $file -Force
+  Start-Service -Name $RustDeskServiceName
+  return "changed"
+}
+
+function Get-RustDeskSetup($url, $dest) {
+  (New-Object System.Net.WebClient).DownloadFile($url, $dest)
+}
+
+# Installieren bzw. auf die freigegebene Version bringen. Liefert $null (installiert) oder einen Fehlertext.
+function Install-RustDesk($rd) {
+  $bad = Get-RustDeskInstructionError $rd
+  if ($bad) { return $bad }
+  # Versuch vermerken, BEVOR geladen wird - auch ein abgebrochener Download zaehlt fuer die Grenze.
+  Set-RustDeskStateValues @{ installAttemptAt = (Get-Date).ToUniversalTime().ToString("o") }
+  $dir = Join-Path $AgentDir "rustdesk"
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  if (Test-ReparsePoint $dir) { return "Download-Ordner ist eine Verknuepfung" }
+  $file = Join-Path $dir ("rustdesk-" + [string]$rd.version + "-x86_64.exe")
+  Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+  try {
+    try { Get-RustDeskSetup ([string]$rd.downloadUrl) $file } catch { return "Download fehlgeschlagen: $($_.Exception.Message)" }
+    if (-not (Test-RustDeskFileHash $file $rd.sha256)) { return "Pruefsumme falsch - nicht installiert" }
+    # Ab hier gehoert die Installation dem Agent (auch eine halb fertige wird spaeter wieder entfernt).
+    Set-RustDeskStateValues @{ managed = $true }
+    $proc = Start-Process -FilePath $file -ArgumentList "--silent-install" -PassThru -NoNewWindow
+    $null = $proc.Handle
+    if (-not $proc.WaitForExit(600000)) { try { $proc.Kill() } catch {}; return "Installation haengt (Zeitueberschreitung)" }
+    for ($i = 0; $i -lt 60; $i++) {
+      if ((Test-Path -LiteralPath $RustDeskExe) -and (Get-Service -Name $RustDeskServiceName -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Seconds 2
+    }
+    if (-not (Test-Path -LiteralPath $RustDeskExe)) { return "Nach der Installation fehlt $RustDeskExe" }
+    if (-not (Get-Service -Name $RustDeskServiceName -ErrorAction SilentlyContinue)) { return "Dienst RustDesk fehlt nach der Installation" }
+    $now = Get-RustDeskInstalledVersion
+    if ($now -ne [string]$rd.version) { return "Nach der Installation meldet RustDesk Version $now statt $($rd.version)" }
+    return $null
+  } finally {
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# Dienst stoppen, deinstallieren, Einstellungen des Dienstes loeschen. Liefert $null oder einen Fehlertext.
+function Remove-RustDesk {
+  Stop-Service -Name $RustDeskServiceName -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $RustDeskExe) {
+    $proc = Start-Process -FilePath $RustDeskExe -ArgumentList "--uninstall" -PassThru -NoNewWindow
+    $null = $proc.Handle
+    if (-not $proc.WaitForExit(300000)) { try { $proc.Kill() } catch {} }
+    for ($i = 0; $i -lt 30; $i++) {
+      if (-not (Get-Service -Name $RustDeskServiceName -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $RustDeskExe)) { break }
+      Start-Sleep -Seconds 2
+    }
+  }
+  Stop-RustDeskProcesses
+  if ((Test-Path -LiteralPath $RustDeskProfileDir) -and -not (Test-ReparsePoint $RustDeskProfileDir)) {
+    Remove-Item -LiteralPath $RustDeskProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if (Get-Service -Name $RustDeskServiceName -ErrorAction SilentlyContinue) { return "Dienst RustDesk ist nach der Deinstallation noch vorhanden" }
+  if (Test-Path -LiteralPath $RustDeskExe) { return "RustDesk ist nach der Deinstallation noch vorhanden" }
+  return $null
+}
+
+function Get-RustDeskId {
+  $tmp = Join-Path $AgentDir "rustdesk-id.tmp"
+  try {
+    $proc = Start-Process -FilePath $RustDeskExe -ArgumentList "--get-id" -PassThru -NoNewWindow -RedirectStandardOutput $tmp
+    $null = $proc.Handle
+    if (-not $proc.WaitForExit(30000)) { try { $proc.Kill() } catch {}; return $null }
+    $out = [string](Get-Content -LiteralPath $tmp -Raw -ErrorAction Stop)
+    $digits = $out -replace '\s', ''
+    if ($digits -match '^\d{6,12}$') { return $digits }
+    if ($out -match '(?<!\d)(\d{6,12})(?!\d)') { return $Matches[1] }
+  } catch {
+  } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  return $null
+}
+
+# Kennwort an das CRM melden. Ergebnis: ok | off (403 rustdesk-off) | retry (Netz, 429, 5xx) | rejected (4xx).
+# Ausnahmetexte werden nicht weitergegeben.
+function Send-RustDeskPassword($id, $password) {
+  $api = $cfg.reportUrl -replace '/report$', '/rustdesk/password'
+  $body = [pscustomobject]@{ hostname = $env:COMPUTERNAME; id = $id; password = $password } | ConvertTo-Json -Compress
+  try {
+    Invoke-RestMethod -Method Post -Uri $api -Headers @{ Authorization = "Bearer $($cfg.token)" } `
+      -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30 | Out-Null
+    return [pscustomobject]@{ result = "ok"; code = 200 }
+  } catch {
+    $code = 0
+    try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+    if ($code -eq 403) { return [pscustomobject]@{ result = "off"; code = $code } }
+    if ($code -eq 0 -or $code -eq 429 -or $code -ge 500) { return [pscustomobject]@{ result = "retry"; code = $code } }
+    return [pscustomobject]@{ result = "rejected"; code = $code }
+  } finally { $body = $null }
+}
+
+# Kennwort lokal setzen ("rustdesk.exe --password"), fuer das eigene Zufallskennwort UND das Kundenkennwort.
+# $true nur bei Exitcode 0. Wirft nie und gibt nichts aus (Ausnahmetexte koennten die Kommandozeile samt
+# Kennwort enthalten).
+function Set-RustDeskLocalPassword($rdPassword) {
+  try {
+    $proc = Start-Process -FilePath $RustDeskExe -ArgumentList @("--password", $rdPassword) -PassThru -NoNewWindow
+    $null = $proc.Handle
+    $ok = $proc.WaitForExit(60000) -and ($proc.ExitCode -eq 0)
+    if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+    return [bool]$ok
+  } catch { return $false }
+}
+
+# Neues Kennwort setzen und melden. Wirft nie; Ergebnis { result, message } - message enthaelt nie das Kennwort
+# (feste Texte statt Ausnahmemeldungen: die koennten die Kommandozeile samt Kennwort enthalten).
+# Geht das Melden schief, gilt beim naechsten Lauf: das CRM fordert weiter an, es wird neu erzeugt.
+function Update-RustDeskPassword($id) {
+  $rdPassword = $null
+  try {
+    $rdPassword = New-RustDeskPassword
+    $set = Set-RustDeskLocalPassword $rdPassword
+    if (-not $set) { return [pscustomobject]@{ result = "local-failed"; message = "Kennwort liess sich lokal nicht setzen" } }
+    $sent = $null
+    try { $sent = Send-RustDeskPassword $id $rdPassword } catch { $sent = [pscustomobject]@{ result = "retry"; code = 0 } }
+    switch ([string]$sent.result) {
+      "ok"       { return [pscustomobject]@{ result = "ok"; message = $null } }
+      "off"      { return [pscustomobject]@{ result = "off"; message = $null } }
+      "rejected" { return [pscustomobject]@{ result = "rejected"; message = "CRM hat das neue Kennwort abgelehnt (HTTP $($sent.code))" } }
+      default    { return [pscustomobject]@{ result = "retry"; message = "Neues Kennwort nicht beim CRM angekommen (HTTP $($sent.code)) - naechster Lauf erneuert es" } }
+    }
+  } catch {
+    return [pscustomobject]@{ result = "local-failed"; message = "Kennwort-Erneuerung fehlgeschlagen" }
+  } finally { $rdPassword = $null }
+}
+
+# Kundenkennwort (v22) setzen. Wirft nie; Ergebnis { result = ok | local-failed; message }. Das Kennwort wird NICHT
+# an das CRM gemeldet (es kommt von dort) und nirgends gespeichert - im Zustand steht nur die Kennung.
+function Set-RustDeskFixedPassword($rd) {
+  $rdPassword = $null
+  try {
+    $rdPassword = [string]$rd.fixedPassword
+    $valid = ($rdPassword -cmatch $RustDeskFixedPasswordPattern) -and ([string]$rd.passwordRev -cmatch $RustDeskPasswordRevPattern)
+    if (-not $valid) { return [pscustomobject]@{ result = "local-failed"; message = "Kundenkennwort vom CRM ungueltig - nicht gesetzt" } }
+    $set = Set-RustDeskLocalPassword $rdPassword
+    if (-not $set) { return [pscustomobject]@{ result = "local-failed"; message = "Kundenkennwort liess sich lokal nicht setzen" } }
+    return [pscustomobject]@{ result = "ok"; message = $null }
+  } catch {
+    return [pscustomobject]@{ result = "local-failed"; message = "Kundenkennwort setzen fehlgeschlagen" }
+  } finally { $rdPassword = $null }
+}
+
+# Reine Entscheidung zum Kennwort nach Installation/Einstellungen (Test: agent-next/test/Test-Collector.ps1).
+#   fixed  = Kundenkennwort setzen: fixedPassword + passwordRev da, und neu installiert oder andere Kennung im Zustand
+#   rotate = eigenes Zufallskennwort erzeugen und melden (rotatePassword oder neu installiert, kein Kundenkennwort)
+#   none   = nichts (z.B. passwordRev ohne fixedPassword: das Kundenkennwort ist schon gesetzt)
+function Get-RustDeskPasswordAction($rd, $stateRev, [bool]$fresh) {
+  $hasFixed = [bool]($rd.PSObject.Properties["fixedPassword"] -and $rd.fixedPassword)
+  $rev = $(if ($rd.PSObject.Properties["passwordRev"] -and $rd.passwordRev) { [string]$rd.passwordRev } else { "" })
+  if ($hasFixed -and $rev) {
+    if ($fresh -or [string]$stateRev -cne $rev) { return "fixed" }
+    return "none"
+  }
+  if ($rd.rotatePassword -eq $true -or $fresh) { return "rotate" }
+  return "none"
+}
+
+# Ablauf je Hauptlauf, nach dem Bericht ($rd = Feld "rustdesk" der Antwort, $null = nichts tun).
+function Invoke-RustDesk($rd) {
+  $st = Get-RustDeskState
+  $installedVersion = Get-RustDeskInstalledVersion
+  $cfgText = ""
+  try { $f = Join-Path $RustDeskConfigDir "RustDesk2.toml"; if (Test-Path -LiteralPath $f) { $cfgText = [System.IO.File]::ReadAllText($f) } } catch {}
+  $lastAttempt = $null
+  if ($st -and $st.installAttemptAt) {
+    try { $lastAttempt = [datetime]::Parse([string]$st.installAttemptAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch {}
+  }
+  $ctx = @{
+    hasDesktop = (Test-HasDesktop); localOff = (Test-RustDeskLocallyOff); installedVersion = $installedVersion
+    managed = [bool]($st -and $st.managed -eq $true)
+    ourServer = [bool]($rd -and $rd.server -and ((Get-RustDeskTomlOption $cfgText 'custom-rendezvous-server') -eq [string]$rd.server))
+    lastAttempt = $lastAttempt; lastError = $(if ($st -and $st.state -eq "error") { $st.error } else { $null })
+  }
+  $plan = Get-RustDeskAction $rd $ctx
+  switch ($plan.action) {
+    "none" {
+      if ($plan.state -eq "not-installed" -or $plan.state -eq "no-desktop") {
+        Set-RustDeskStateValues @{ state = $plan.state; error = $plan.error; id = $null; version = $null; passwordRev = $null }
+      } elseif ($plan.state) {
+        Set-RustDeskStateValues @{ state = $plan.state; error = $plan.error; version = $installedVersion }
+      }
+      return
+    }
+    "remove" {
+      $e = Remove-RustDesk
+      if ($e) { Set-RustDeskStateValues @{ state = "error"; error = $e } }
+      else { Set-RustDeskStateValues @{ state = "removed"; error = $plan.error; id = $null; version = $null; managed = $false; passwordRev = $null } }
+      return
+    }
+  }
+  # install | configure
+  $fresh = $false
+  if ($plan.action -eq "install") {
+    $fresh = -not $installedVersion
+    Set-RustDeskStateValues @{ state = "installing"; error = $null }
+    $e = Install-RustDesk $rd
+    if ($e) { Set-RustDeskStateValues @{ state = "error"; error = $e; version = (Get-RustDeskInstalledVersion) }; return }
+    # Neu installiert: ein frueher gesetztes Kundenkennwort gibt es dort nicht mehr.
+    if ($fresh) { Set-RustDeskStateValues @{ passwordRev = $null } }
+  }
+  if ($ctx.ourServer -and -not $ctx.managed) { Set-RustDeskStateValues @{ managed = $true } }
+  [void](Set-RustDeskSettings $rd)
+  $svc = Get-Service -Name $RustDeskServiceName -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -ne "Running") { Start-Service -Name $RustDeskServiceName; Start-Sleep -Seconds 3 }
+  $id = Get-RustDeskId
+  $state = "installed"; $err = $plan.error
+  # Nach einer Neuinstallation gibt es noch kein festes Kennwort - dann immer eines setzen (Kundenkennwort, falls
+  # das CRM eines schickt, sonst ein eigenes).
+  $stateRev = $null
+  $cur = Get-RustDeskState
+  if ($cur -and $cur.PSObject.Properties["passwordRev"]) { $stateRev = $cur.passwordRev }
+  switch (Get-RustDeskPasswordAction $rd $stateRev $fresh) {
+    "fixed" {
+      $fx = Set-RustDeskFixedPassword $rd
+      if ($fx.result -eq "ok") { Set-RustDeskStateValues @{ passwordRev = [string]$rd.passwordRev } }
+      else { $state = "error"; $err = $fx.message }
+    }
+    "rotate" {
+      $pw = Update-RustDeskPassword $id
+      # Lokal gesetzt (auch wenn das Melden scheiterte): ab jetzt gilt das eigene Kennwort, kein Kundenkennwort.
+      if ($pw.result -ne "local-failed") { Set-RustDeskStateValues @{ passwordRev = $null } }
+      if ($pw.result -eq "rejected" -or $pw.result -eq "local-failed") { $state = "error"; $err = $pw.message }
+      elseif ($pw.result -eq "retry") { $err = $pw.message }
+      # "off": RustDesk wurde inzwischen abgeschaltet - nichts weiter, der naechste Lauf entfernt es.
+    }
+  }
+  if (-not $id -and $state -ne "error") { $err = $(if ($err) { "$err; " } else { "" }) + "RustDesk-ID nicht lesbar" }
+  Set-RustDeskStateValues @{ state = $state; error = $err; id = $id; version = (Get-RustDeskInstalledVersion) }
 }
 
 # "Problem melden" aus dem Symbol: Das Tray-Programm legt Meldungen als JSON in diesen Ordner (Benutzer duerfen
@@ -601,6 +1410,9 @@ function Write-AgentStatus($result, $message, $resp) {
     lastSuccessAt = $(if ($result -eq "ok") { $now } elseif ($old) { $old.lastSuccessAt } else { $null })
     customerName  = $(if ($resp -and $resp.customerName) { [string]$resp.customerName } elseif ($old) { $old.customerName } else { $null })
     teamviewerId  = $(if ($tvInfo) { $tvInfo.id } else { $null })
+    # v21: fuer das Tray-Programm ("Fernwartung (Ausweichweg)"). Die ID ist kein Geheimnis, das Kennwort steht nie hier.
+    rustdeskId    = $(if ($rustdeskReport -and $rustdeskReport.state -eq "installed") { $rustdeskReport.id } else { $null })
+    rustdeskState = $(if ($rustdeskReport) { $rustdeskReport.state } else { $null })
     manufacturer  = $(if ($hardware) { $hardware.manufacturer } else { $null })
     model         = $(if ($hardware) { $hardware.model } else { $null })
     serial        = $(if ($hardware) { $hardware.serial } else { $null })
@@ -648,51 +1460,113 @@ if ($Poll) {
 
 # --- Signiertes Self-Update --------------------------------------------------
 # Best-effort: jeder Fehler laesst die aktuelle Version unveraendert weiterlaufen.
-# $updateStatus landet im Report, damit das CRM sieht, ob Updates ankommen.
+# $updateStatus landet im Report, damit das CRM sieht, ob Updates ankommen:
+#   uptodate | hold (CRM haelt Updates an) | check-failed | signature-invalid | syntax-error |
+#   selftest-failed-N | rolled-back-from-N | update-available-N (DryRun) | updated-to-N
+#
+# Ablauf (v20):
+#  1. CRM fragen, welcher Stand fuer DIESES Geraet freigegeben ist (/api/agent/update): "stable",
+#     "candidate" (Vorab-Geraet) oder "hold". Antwortet das CRM darauf nicht, gilt der allgemeine Stand.
+#  2. Datei + Signatur holen, Signatur gegen den eingebetteten Schluessel pruefen, Version > laufende.
+#  3. Syntax pruefen, dann die neue Datei mit -SelfTest auf DIESEM Geraet laufen lassen (sammelt alles,
+#     sendet nichts, aendert nichts). Nur bei "SELFTEST-OK <version>" und Exitcode 0 wird getauscht.
+#  4. Tauschen (alte Datei als .bak), neue Version sofort echt laufen lassen. Endet sie mit einem Fehler,
+#     der nicht nur "Bericht nicht gesendet" ist (Exitcode 3), stellt diese Instanz die alte Datei wieder
+#     her und meldet rolled-back-from-N. Eine abgelehnte Fassung (gleiche Signatur) wird nicht erneut
+#     versucht - erst eine neu signierte.
+$ExitReportNotSent = 3
 $updateStatus = "uptodate"
-try {
-  $base = $cfg.reportUrl -replace '/api/agent/report$', '/agent/'
-  $wc = New-Object System.Net.WebClient
-  $remoteBytes = $wc.DownloadData($base + "collector.ps1")
-  $sigText = ([System.Text.Encoding]::ASCII.GetString($wc.DownloadData($base + "collector.ps1.sig"))).Trim()
+if (-not $SelfTest) {
+  try {
+    $apiBase = $cfg.reportUrl -replace '/api/agent/report$', ''
+    $updPath = "/agent/collector.ps1"
+    $hold = $false
+    try {
+      $offer = Invoke-RestMethod -Uri ($apiBase + "/api/agent/update?platform=windows&version=$CollectorVersion&hostname=" + [uri]::EscapeDataString($env:COMPUTERNAME)) `
+        -Headers @{ Authorization = "Bearer $($cfg.token)" } -TimeoutSec 20
+      if ($offer.channel -eq "hold") { $hold = $true }
+      # Nur die zwei bekannten Pfade annehmen - das CRM kann den Agent nicht auf eine andere Datei lenken.
+      elseif ([string]$offer.path -eq "/agent/candidate/collector.ps1") { $updPath = "/agent/candidate/collector.ps1" }
+    } catch {}
 
-  $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
-  $rsa.FromXmlString($SigningKeyXml)
-  $sigOk = $rsa.VerifyData($remoteBytes, "SHA256", [Convert]::FromBase64String($sigText))
-
-  if (-not $sigOk) {
-    $updateStatus = "signature-invalid"
-    Write-Warning "Self-Update abgelehnt: Signatur ungueltig."
-  } else {
-    $remoteText = [System.Text.Encoding]::UTF8.GetString($remoteBytes)
-    $remoteVersion = 0
-    if ($remoteText -match '(?m)^# collector-version:\s*(\d+)') { $remoteVersion = [int]$Matches[1] }
-    if ($remoteVersion -le $CollectorVersion) {
-      $updateStatus = "uptodate"
+    if ($hold) {
+      $updateStatus = "hold"
     } else {
-      $errs = $null
-      [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$errs)
-      if ($errs -and $errs.Count -gt 0) {
-        $updateStatus = "syntax-error"
-        Write-Warning "Self-Update abgelehnt: neue Version hat Syntaxfehler."
-      } elseif ($DryRun) {
-        $updateStatus = "update-available-$remoteVersion"
-        Write-Output "DryRun: Update auf Version $remoteVersion waere gueltig, wird nicht installiert."
+      $wc = New-Object System.Net.WebClient
+      $remoteBytes = $wc.DownloadData($apiBase + $updPath)
+      $sigText = ([System.Text.Encoding]::ASCII.GetString($wc.DownloadData($apiBase + $updPath + ".sig"))).Trim()
+
+      $sigOk = Test-AgentSignature $remoteBytes $sigText
+
+      if (-not $sigOk) {
+        $updateStatus = "signature-invalid"
+        Write-Warning "Self-Update abgelehnt: Signatur ungueltig."
       } else {
-        $tmp = "$PSCommandPath.new"
-        [System.IO.File]::WriteAllBytes($tmp, $remoteBytes)
-        Copy-Item $PSCommandPath "$PSCommandPath.bak" -Force
-        Move-Item $tmp $PSCommandPath -Force
-        $updateStatus = "updated-to-$remoteVersion"
-        Write-Output "Self-Update: collector.ps1 auf Version $remoteVersion aktualisiert - starte neue Version"
-        # Sofort mit der neuen Version laufen, damit der Bericht aktuell ist (nicht erst beim naechsten Lauf).
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath | Out-Null
-        exit 0
+        $remoteText = [System.Text.Encoding]::UTF8.GetString($remoteBytes)
+        $remoteVersion = 0
+        if ($remoteText -match '(?m)^# collector-version:\s*(\d+)') { $remoteVersion = [int]$Matches[1] }
+        $sigId = $sigText.Substring(0, [Math]::Min(24, $sigText.Length))
+        $rejected = $null
+        $stUpd = Get-AgentState
+        if ($stUpd.PSObject.Properties["rejectedUpdate"]) { $rejected = $stUpd.rejectedUpdate }
+        if ($remoteVersion -le $CollectorVersion) {
+          $updateStatus = "uptodate"
+        } elseif ($rejected -and [string]$rejected.sig -eq $sigId) {
+          # Diese Fassung ist hier schon gescheitert - nicht alle zwei Stunden neu versuchen.
+          $updateStatus = [string]$rejected.status
+        } else {
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$errs)
+          if ($errs -and $errs.Count -gt 0) {
+            $updateStatus = "syntax-error"
+            Write-Warning "Self-Update abgelehnt: neue Version hat Syntaxfehler."
+          } elseif ($DryRun) {
+            $updateStatus = "update-available-$remoteVersion"
+            Write-Output "DryRun: Update auf Version $remoteVersion waere gueltig, wird nicht installiert."
+          } else {
+            # Selbsttest der neuen Datei (eigener Name mit .ps1 - powershell -File nimmt nichts anderes).
+            $nextFile = Join-Path $PSScriptRoot "collector.next.ps1"
+            $testLog = Join-Path $AgentDir "selftest.log"
+            [System.IO.File]::WriteAllBytes($nextFile, $remoteBytes)
+            $testOk = $false
+            try {
+              $proc = Start-Process -FilePath "powershell.exe" -PassThru -NoNewWindow -RedirectStandardOutput $testLog -ArgumentList @(
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$nextFile`"", "-SelfTest")
+              $null = $proc.Handle   # sonst ist ExitCode nach dem Ende leer (siehe winget)
+              if ($proc.WaitForExit(600000)) {
+                $out = ""
+                try { $out = [string](Get-Content -LiteralPath $testLog -Raw -ErrorAction Stop) } catch {}
+                $testOk = ($proc.ExitCode -eq 0) -and ($out -match "(?m)^SELFTEST-OK $remoteVersion\s*$")
+              } else {
+                try { $proc.Kill() } catch {}
+              }
+            } catch {}
+            if (-not $testOk) {
+              Remove-Item -LiteralPath $nextFile -Force -ErrorAction SilentlyContinue
+              $updateStatus = "selftest-failed-$remoteVersion"
+              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; at = (Get-Date).ToUniversalTime().ToString("o") }) }
+              Write-Warning "Self-Update abgelehnt: Selbsttest der Version $remoteVersion fehlgeschlagen."
+            } else {
+              Copy-Item -LiteralPath $PSCommandPath -Destination "$PSCommandPath.bak" -Force
+              Move-Item -LiteralPath $nextFile -Destination $PSCommandPath -Force
+              Write-Output "Self-Update: collector.ps1 auf Version $remoteVersion aktualisiert - starte neue Version"
+              # Sofort mit der neuen Version laufen, damit der Bericht aktuell ist - und um zu sehen, ob sie laeuft.
+              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath | Out-Null
+              $code = $LASTEXITCODE
+              if ($code -eq 0 -or $code -eq $ExitReportNotSent) { exit $code }
+              # Neue Version ist gescheitert: alte Datei zurueck, mit dieser Instanz weitermachen und es melden.
+              Copy-Item -LiteralPath "$PSCommandPath.bak" -Destination $PSCommandPath -Force
+              $updateStatus = "rolled-back-from-$remoteVersion"
+              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; at = (Get-Date).ToUniversalTime().ToString("o") }) }
+              Write-Warning "Self-Update zurueckgenommen: Version $remoteVersion endete mit Exitcode $code."
+            }
+          }
+        }
       }
     }
+  } catch {
+    $updateStatus = "check-failed"
   }
-} catch {
-  $updateStatus = "check-failed"
 }
 
 $started = Get-Date
@@ -718,6 +1592,15 @@ $disks = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Obj
 # Gestoppte Auto-Start-Dienste (das CRM filtert bekannte harmlose heraus)
 $svc = @(Safe { Get-Service | Where-Object { $_.StartType -eq "Automatic" -and $_.Status -ne "Running" } |
        Select-Object -ExpandProperty Name } @())
+# v23: je gestopptem Auto-Dienst Ausloeser/verzoegert/Exit-Codes (Get-StoppedServiceDetails)
+$svcExit = Safe {
+  $h = @{}
+  foreach ($s in @(Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State<>'Running'" -ErrorAction Stop)) {
+    $h[[string]$s.Name] = @{ exitCode = [long]$s.ExitCode; serviceExitCode = [long]$s.ServiceSpecificExitCode }
+  }
+  $h
+} @{}
+$svcDetail = @(Safe { Get-StoppedServiceDetails $svc $svcExit } @())
 
 # --- Windows Update: offene Updates, Details, letzte Installation -------------
 $updInfo = Timed "windowsUpdate" {
@@ -770,6 +1653,8 @@ $osInfo = [pscustomobject]@{
   edition        = if ($osReg) { [string]$osReg.EditionID } else { $null }
   ubr            = if ($osReg) { $osReg.UBR } else { $null }
   installDate    = $(if ($os.InstallDate) { $os.InstallDate.ToUniversalTime().ToString("o") } else { $null })
+  # v21: "Client" | "Server" | "Server Core" - das CRM schaltet RustDesk bei Server Core aus.
+  installationType = if ($osReg) { [string]$osReg.InstallationType } else { $null }
 }
 
 # --- Hardware / Virtualisierung ------------------------------------------------
@@ -912,7 +1797,11 @@ $backup = Timed "backup" { Get-BackupInfo $roles } $null
 
 # --- Netzwerk-Scan: lokale /24-Bereiche per Ping-Sweep aufwecken, dann ARP ---
 # Leichter Scan (nur Ping + ARP), KEIN Portscan. Best-effort.
+# Abschaltbar (v20): je Kunde im CRM (kommt mit der Antwort auf den Bericht und wird als "networkScan"
+# in agent-config.json gemerkt) oder am Geraet selbst mit "networkScan": false. Im Selbsttest nie.
+$scanEnabled = -not ($SelfTest -or ($cfg.PSObject.Properties["networkScan"] -and $cfg.networkScan -eq $false))
 $network = Timed "network" {
+  if (-not $scanEnabled) { return }
   # Alle lokalen privaten IPv4-Adressen - pro /24 ein Ping-Sweep.
   $locals = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)' }
@@ -959,7 +1848,8 @@ $network = Timed "network" {
 # Abhol-Task fuer Fernbefehle sicherstellen (best-effort).
 $trayState = $null
 $tvInfo = Safe { Get-TeamViewerInfo } $null
-if (-not $DryRun) { Safe { Register-PollTask }; Safe { Set-MainTaskInterval }; Safe { Set-TaskUserRunnable }; $trayState = Safe { Install-Tray } "Fehler" }
+$rustdeskReport = Safe { Get-RustDeskReport } $null
+if (-not $DryRun) { Safe { Register-PollTask }; Safe { Set-MainTaskInterval }; Safe { [void](Set-MainTaskTimeLimit) }; Safe { Set-TaskUserRunnable }; $trayState = Safe { Install-Tray } "Fehler" }
 
 $payload = [pscustomobject]@{
   collectorVersion = $CollectorVersion
@@ -982,6 +1872,8 @@ $payload = [pscustomobject]@{
   updates          = $updInfo
   pendingReboot    = $pendingReboot
   servicesCritical = $svc
+  # v23: [{ name, delayed, trigger, exitCode, serviceExitCode }] zu den Namen in servicesCritical
+  servicesDetail   = $svcDetail
   roles            = $roles
   hardware         = $hardware
   security         = $security
@@ -993,8 +1885,22 @@ $payload = [pscustomobject]@{
   network          = @($network | Where-Object { $_ -ne $null })
   tray             = $trayState
   teamviewer       = $tvInfo
+  # v21: Stand von RustDesk nach dem letzten Lauf { id, version, state, error } - nie ein Kennwort.
+  rustdesk         = $rustdeskReport
+  agent            = [pscustomobject]@{
+    path          = $PSScriptRoot
+    dataDir       = $agentDirState
+    commandsLocal = $(if (Test-CommandsLocallyOff) { "off" } else { "on" })
+    rustdeskLocal = $(if (Safe { Test-RustDeskLocallyOff } $false) { "off" } else { "on" })
+    networkScan   = [bool]$scanEnabled
+  }
 } | ConvertTo-Json -Depth 7 -Compress
 
+if ($SelfTest) {
+  # Genau diese Zeile wertet die laufende Version beim Update aus.
+  Write-Output "SELFTEST-OK $CollectorVersion"
+  exit 0
+}
 if ($DryRun) {
   Write-Output $payload
   Write-Output "DryRun: nichts gesendet (Sammeldauer $([math]::Round(((Get-Date) - $started).TotalSeconds, 1)) s, $($payload.Length) Zeichen)."
@@ -1008,9 +1914,37 @@ try {
     -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 30
 } catch {
   $err = $_.Exception.Message
+  $code = 0
+  try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+  if ($code -eq 409) { $err = "Vom CRM abgelehnt: der Token gehoert zu einem anderen Rechnernamen (Geraet umbenannt?)" }
   Safe { Write-AgentStatus "error" ("Bericht nicht gesendet: " + $err) $null }
-  throw
+  Write-Warning ("Bericht nicht gesendet: " + $err)
+  # Eigener Exitcode: "gesammelt, aber nicht zugestellt" ist kein Fehler der Version (siehe Self-Update).
+  exit $ExitReportNotSent
 }
 Safe { Write-AgentStatus "ok" "Bericht gesendet" $resp }
 
+# Einstellungen vom CRM uebernehmen (v20): Netzwerk-Scan je Kunde.
+Safe {
+  if ($resp -and $resp.settings -and $resp.settings.PSObject.Properties["networkScan"]) {
+    $want = [bool]$resp.settings.networkScan
+    $have = -not ($cfg.PSObject.Properties["networkScan"] -and $cfg.networkScan -eq $false)
+    if ($want -ne $have) {
+      if ($cfg.PSObject.Properties["networkScan"]) { $cfg.networkScan = $want } else { $cfg | Add-Member -NotePropertyName "networkScan" -NotePropertyValue $want }
+      Save-AgentConfig
+    }
+  }
+}
+
 Write-Output "Report gesendet: $($env:COMPUTERNAME) -> $($cfg.reportUrl)"
+
+# RustDesk (v21): erst nach dem Bericht und nur, wenn die Antwort das Feld "rustdesk" hat (fehlt es, hatte das
+# CRM eine Stoerung oder ist aelter - dann bleibt alles, wie es ist). Der Stand geht mit dem naechsten Bericht
+# raus. Fehler hier aendern den Exitcode nicht (sonst nimmt das Self-Update eine neue Version zurueck).
+if ($resp -and $resp.PSObject.Properties["rustdesk"]) {
+  try { Invoke-RustDesk $resp.rustdesk } catch {
+    $rdErr = "RustDesk: " + [string]$_.Exception.Message
+    Safe { Set-RustDeskStateValues @{ state = "error"; error = $rdErr } }
+    Write-Warning $rdErr
+  }
+}
