@@ -1,5 +1,5 @@
 # IT-Solutions Asset-Collector
-# collector-version: 25
+# collector-version: 26
 # Infrastruktur-Scan (nur lesend) -> POST an das CRM. Zusaetzlich fuehrt er die FESTEN Befehle
 # windows-update, winget-upgrade, rescan und reboot aus, wenn das CRM sie fuer dieses Geraet
 # freigegeben hat (Opt-in) und der Nutzer sie ausgeloest hat. Kein freies Skript.
@@ -10,6 +10,8 @@
 # im Zustand steht nur seine Kennung (passwordRev). Ohne Kundenkennwort bleibt es beim eigenen Zufallskennwort.
 # Ab v23 meldet er zu jedem gestoppten Autostart-Dienst Ausloeser-Start, verzoegerten Start und Exit-Codes
 # (servicesDetail) - Grundlage der Selbstheilung (docs/plan-selbstheilung.md).
+# Ab v26: eigene Tagesgrenze der Selbstheilung am Geraet, pausierte Dienste werden nicht angefasst, die
+# Zustandsdatei wird unter einer Sperre und atomar geschrieben (Haupt- und Poll-Task gleichzeitig).
 # Ab v25 Selbstheilung Stufe 1: startet abgestuerzte Autostart-Dienste und aktualisiert Defender-Signaturen,
 # wenn das CRM es in der Antwort anweist (selfHeal) - nur Aktionen aus der festen Liste $SelfHealActions.
 # Lokal sperren: commands.off, "commands": false oder nur die Selbstheilung "selfHeal": false.
@@ -44,7 +46,7 @@ $ErrorActionPreference = "Stop"
 # TLS 1.2 erzwingen (Windows PowerShell 5.1 nutzt sonst veraltetes TLS).
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$CollectorVersion = 25
+$CollectorVersion = 26
 $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHCURTOYeD6Az/Udz8JavYAf7SQmISWfe28nVhzskliDyYyy23RiS9NpEnS0tqMXBNr+tKz29N4wOhTdyhqsIyAulxN9rK+VA+WyF9lNBmTI94OvUJ3qeebgrJpHThdVILVVhqQVwUjTJvq2ZQDoCZcofdGYVWowBRyCewoW9KMnDsoEGXy/1/nuxKRB4GicQMo4P5+HMWbNQFf+c5n+qGKE3N4TdPUHQOE38i25y5zgJ8e88Olqhla2cKfhU5wwJhZ5JgvR/R6BSt0QAxdXmkOLtfjH8SWIyHLdaUXRQyWPo4cb2bDaUsEbL3R7IapkqejvGwQJMsamoGU9xVUP0+Cj/UlpVYWQ1wSmFnIZS02LG7bpAIfkeUEhc/3/iu2nJ/PV2dROIHZ1rlxNBwcmWb0QnaYEYHd1IGHdVCMBpx2ggmgChphkbhhaGd3r84ZRt3SmIefwmx025R/CgSX/6Fvsqih</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 # Zweiter Schluessel (v20): sein privater Teil liegt getrennt vom ersten (Passwort-Manager, nicht auf dem
 # Arbeitsplatz). Geht der erste verloren oder muss er ersetzt werden, laesst sich mit dem zweiten weiter
@@ -297,10 +299,27 @@ $StatePath = Join-Path $AgentDir "agent-state.json"
 function Get-AgentState {
   try { return (Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return [pscustomobject]@{} }
 }
+# v26: Haupt- und Poll-Task koennen gleichzeitig schreiben - Lesen-Aendern-Schreiben unter einer systemweiten
+# Sperre, geschrieben ueber eine Zwischendatei (ein abgebrochener Lauf hinterlaesst keine halbe Datei).
+# Ohne Sperre (Zeitueberschreitung nach 10 s) wird trotzdem geschrieben - wie bis v25.
 function Set-AgentStateValue($name, $value) {
-  $st = Get-AgentState
-  if ($st.PSObject.Properties[$name]) { $st.$name = $value } else { $st | Add-Member -NotePropertyName $name -NotePropertyValue $value }
-  $st | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StatePath -Encoding UTF8
+  $lock = $null; $held = $false
+  try {
+    $lock = New-Object System.Threading.Mutex($false, "Global\ITSolutionsAgentState")
+    try { $held = $lock.WaitOne(10000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+  } catch { $lock = $null }
+  try {
+    $st = Get-AgentState
+    if ($st.PSObject.Properties[$name]) { $st.$name = $value } else { $st | Add-Member -NotePropertyName $name -NotePropertyValue $value }
+    $tmp = "$StatePath.tmp"
+    $st | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmp -Encoding UTF8
+    # [NullString]: ein $null wuerde als "" uebergeben (ungueltiger Pfad); Replace geht nicht ueberall -> Move
+    $done = $false
+    if (Test-Path -LiteralPath $StatePath) { try { [IO.File]::Replace($tmp, $StatePath, [NullString]::Value); $done = $true } catch {} }
+    if (-not $done) { Move-Item -LiteralPath $tmp -Destination $StatePath -Force }
+  } finally {
+    if ($lock) { if ($held) { try { $lock.ReleaseMutex() } catch {} }; $lock.Dispose() }
+  }
 }
 
 # Umzug auf den Agent-Host (2026-10-22): crm.it-villach.at -> managed.it-villach.at. Nur wenn der neue Host von hier
@@ -1330,6 +1349,9 @@ function Invoke-RustDesk($rd) {
 $SelfHealActions = @("service-start", "defender-update")
 $SelfHealMaxPerRun = 5
 $SelfHealServiceWaitSec = 30
+# v26: eigene Grenze am Geraet je Aktion und Ziel in 24 Stunden (wie SELFHEAL_LIMITS im CRM) - greift auch,
+# wenn das CRM sich irrt. Gezaehlt werden ausgefuehrte Versuche (selfHealLog im Zustand).
+$SelfHealLimits = @{ "service-start" = 2; "defender-update" = 4 }
 
 # Huellen um Dienst- und Defender-Aufrufe (Test-Collector.ps1 ersetzt sie durch Testdoppel).
 function Get-AgentService([string]$name) {
@@ -1363,6 +1385,23 @@ function Get-SelfHealActionError($a) {
   return $null
 }
 
+# Ausgefuehrte Versuche der letzten 24 Stunden [{ a, t, at }] (at = UTC, ISO 8601).
+function Get-SelfHealLog {
+  $since = [DateTime]::UtcNow.AddHours(-24)
+  return @(@((Get-AgentState).selfHealLog) | Where-Object {
+    $_ -and $_.at -and ([DateTime]::Parse([string]$_.at, [Globalization.CultureInfo]::InvariantCulture,
+      [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)) -gt $since })
+}
+function Get-SelfHealLimitRefusal([string]$action, [string]$target) {
+  $n = @(Get-SelfHealLog | Where-Object { [string]$_.a -ceq $action -and ([string]$_.t).ToLowerInvariant() -eq $target.ToLowerInvariant() }).Count
+  if ($n -ge $SelfHealLimits[$action]) { return "abgelehnt: Grenze am Geraet ($($SelfHealLimits[$action]) in 24 Stunden)" }
+  return $null
+}
+function Add-SelfHealLog([string]$action, [string]$target) {
+  $entry = [pscustomobject]@{ a = $action; t = $target; at = [DateTime]::UtcNow.ToString("o") }
+  Set-AgentStateValue "selfHealLog" @(@(Get-SelfHealLog) + @($entry) | Select-Object -Last 50)
+}
+
 function New-SelfHealResult($id, [bool]$ok, [string]$detail) {
   if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
   return [pscustomobject]@{ id = $id; ok = $ok; detail = $detail }
@@ -1380,12 +1419,20 @@ function Invoke-SelfHealAction($a) {
       $s = Get-AgentService ([string]$a.target)
       if (-not $s) { return (New-SelfHealResult $a.id $false "Dienst nicht gefunden") }
       if ($s.State -eq "Running") { return (New-SelfHealResult $a.id $true "lief bereits") }
+      # v26: pausiert hat jemand absichtlich - nicht anfassen (Start() wuerde mit unklarem Fehler abbrechen)
+      if ($s.State -like "Pause*") { return (New-SelfHealResult $a.id $false "nicht angefasst: Dienst pausiert") }
       if ($s.StartMode -ne "Auto") { return (New-SelfHealResult $a.id $false "nicht mehr Autostart ($($s.StartMode))") }
+      $limit = Get-SelfHealLimitRefusal "service-start" ([string]$s.Name)
+      if ($limit) { return (New-SelfHealResult $a.id $false $limit) }
+      Add-SelfHealLog "service-start" ([string]$s.Name)
       Start-AgentService ([string]$s.Name)
       $after = Get-AgentService ([string]$s.Name)
       if ($after -and $after.State -eq "Running") { return (New-SelfHealResult $a.id $true "gestartet") }
       return (New-SelfHealResult $a.id $false "startet nicht (Zustand $(if ($after) { $after.State } else { '?' }))")
     }
+    $limit = Get-SelfHealLimitRefusal "defender-update" "defender"
+    if ($limit) { return (New-SelfHealResult $a.id $false $limit) }
+    Add-SelfHealLog "defender-update" "defender"
     Update-AgentDefender
     return (New-SelfHealResult $a.id $true "Signaturen aktualisiert")
   } catch {
