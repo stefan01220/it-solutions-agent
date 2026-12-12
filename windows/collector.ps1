@@ -1,7 +1,7 @@
 # IT-Solutions Asset-Collector
-# collector-version: 26
+# collector-version: 31
 # Infrastruktur-Scan (nur lesend) -> POST an das CRM. Zusaetzlich fuehrt er die FESTEN Befehle
-# windows-update, winget-upgrade, rescan und reboot aus, wenn das CRM sie fuer dieses Geraet
+# windows-update, winget-upgrade, rescan, reboot und (ab v31) empty-recycle-bin aus, wenn das CRM sie fuer dieses Geraet
 # freigegeben hat (Opt-in) und der Nutzer sie ausgeloest hat. Kein freies Skript.
 # Ab v21 richtet er RustDesk als Ausweichweg fuer die Fernwartung ein bzw. entfernt es wieder, wenn das CRM
 # es fuer diesen Kunden ein- bzw. ausschaltet (Abschnitt "RustDesk" unten, docs/plan-rustdesk.md).
@@ -46,7 +46,7 @@ $ErrorActionPreference = "Stop"
 # TLS 1.2 erzwingen (Windows PowerShell 5.1 nutzt sonst veraltetes TLS).
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$CollectorVersion = 26
+$CollectorVersion = 31
 $SigningKeyXml = '<RSAKeyValue><Modulus>uAxspiYovBEcA7viyD9y1pDu+gw4n/ASAGAgLZHCURTOYeD6Az/Udz8JavYAf7SQmISWfe28nVhzskliDyYyy23RiS9NpEnS0tqMXBNr+tKz29N4wOhTdyhqsIyAulxN9rK+VA+WyF9lNBmTI94OvUJ3qeebgrJpHThdVILVVhqQVwUjTJvq2ZQDoCZcofdGYVWowBRyCewoW9KMnDsoEGXy/1/nuxKRB4GicQMo4P5+HMWbNQFf+c5n+qGKE3N4TdPUHQOE38i25y5zgJ8e88Olqhla2cKfhU5wwJhZ5JgvR/R6BSt0QAxdXmkOLtfjH8SWIyHLdaUXRQyWPo4cb2bDaUsEbL3R7IapkqejvGwQJMsamoGU9xVUP0+Cj/UlpVYWQ1wSmFnIZS02LG7bpAIfkeUEhc/3/iu2nJ/PV2dROIHZ1rlxNBwcmWb0QnaYEYHd1IGHdVCMBpx2ggmgChphkbhhaGd3r84ZRt3SmIefwmx025R/CgSX/6Fvsqih</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 # Zweiter Schluessel (v20): sein privater Teil liegt getrennt vom ersten (Passwort-Manager, nicht auf dem
 # Arbeitsplatz). Geht der erste verloren oder muss er ersetzt werden, laesst sich mit dem zweiten weiter
@@ -484,9 +484,160 @@ function Get-WingetExe {
   return $null
 }
 
+# --- Benutzerdaten auf C: messen, Papierkorb leeren (v31) ---------------------------------------------
+# Downloads und Papierkorb sind Benutzerdaten: die Selbstheilung (disk-cleanup) laesst sie aus. Der Collector
+# meldet nur ihre Groesse (userData), damit im CRM sichtbar ist, wo der Platz liegt. Geloescht wird davon
+# ausschliesslich der Papierkorb, nur per Fernbefehl "empty-recycle-bin" und nur Eintraege, die seit mindestens
+# $RecycleMinAgeDays Tagen im Papierkorb liegen. Downloads werden nie geloescht. Verknuepfte Ordner
+# (Junction/Symlink) werden weder vermessen noch betreten.
+$RecycleMinAgeDays = 30
+$UserDataMaxSeconds = 60
+$RecycleEmptyMaxSeconds = 300
+
+function Get-RecycleBinRoot { return (Join-Path $env:SystemDrive '$Recycle.Bin') }
+
+# Eintraege des Papierkorbs: je geloeschtem Objekt eine $I-Datei (Groesse ab Byte 8, Loeschzeit als FILETIME ab
+# Byte 16 - gleich in Format 1 und 2) und daneben das Objekt selbst ($R..., Datei oder Ordner).
+function Get-RecycleBinItems([string]$binRoot) {
+  $items = @()
+  if (-not (Test-Path -LiteralPath $binRoot -PathType Container) -or (Test-ReparsePoint $binRoot)) { return $items }
+  foreach ($sidDir in @((New-Object System.IO.DirectoryInfo($binRoot)).GetDirectories())) {
+    if (($sidDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    $infos = @()
+    try { $infos = @($sidDir.GetFiles('$I*')) } catch { continue }
+    foreach ($i in $infos) {
+      if (($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      try {
+        $fs = [System.IO.File]::Open($i.FullName, 'Open', 'Read', 'ReadWrite')
+        try {
+          $buf = New-Object byte[] 24
+          if ($fs.Read($buf, 0, 24) -lt 24) { continue }
+        } finally { $fs.Dispose() }
+        $size = [BitConverter]::ToInt64($buf, 8)
+        $deleted = [DateTime]::FromFileTimeUtc([BitConverter]::ToInt64($buf, 16))
+        $items += [pscustomobject]@{
+          info = $i.FullName; data = (Join-Path $sidDir.FullName ('$R' + $i.Name.Substring(2)))
+          size = [math]::Max([long]0, $size); deletedUtc = $deleted
+        }
+      } catch {}
+    }
+  }
+  return $items
+}
+
+# Groesse eines Ordners in Bytes, ohne Verknuepfungen zu folgen. $state.partial = $true, wenn die Zeit nicht reichte.
+function Get-DirSizeBytes([string]$root, [datetime]$deadline, $state) {
+  $sum = [long]0
+  if (Test-ReparsePoint $root) { return $sum }
+  $stack = New-Object System.Collections.Stack
+  $stack.Push((New-Object System.IO.DirectoryInfo($root)))
+  while ($stack.Count -gt 0) {
+    if ((Get-Date) -ge $deadline) { $state.partial = $true; break }
+    $dir = $stack.Pop()
+    $entries = @()
+    try { $entries = @($dir.GetFileSystemInfos()) } catch { continue }
+    foreach ($e in $entries) {
+      if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e) } else { $sum += $e.Length }
+    }
+  }
+  return $sum
+}
+
+# Fuer den Bericht: { recycleBinGb, recycleBinOldGb, downloads: [{ user, gb }], partial }. Downloads ab 0,1 GB,
+# die groessten 10. Nur Groessen - keine Datei- oder Ordnernamen.
+function Get-UserDataSpace([string]$usersRoot = (Join-Path $env:SystemDrive "Users"), [string]$binRoot = (Get-RecycleBinRoot)) {
+  $deadline = (Get-Date).AddSeconds($UserDataMaxSeconds)
+  $state = @{ partial = $false }
+  $cut = (Get-Date).ToUniversalTime().AddDays(-$RecycleMinAgeDays)
+  $bin = [long]0; $binOld = [long]0
+  foreach ($it in @(Get-RecycleBinItems $binRoot)) {
+    $bin += $it.size
+    if ($it.deletedUtc -lt $cut) { $binOld += $it.size }
+  }
+  $dl = @()
+  foreach ($u in @(Get-ChildItem -LiteralPath $usersRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+    if (($u.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    $p = Join-Path $u.FullName "Downloads"
+    # Fremdes Profil ohne Leserecht (nur ohne SYSTEM-Rechte, z.B. im lokalen Test): auslassen statt abbrechen
+    $isDir = $false
+    try { $isDir = [System.IO.Directory]::Exists($p) } catch {}
+    if (-not $isDir) { continue }
+    $b = Get-DirSizeBytes $p $deadline $state
+    if ($b -ge 100MB) { $dl += [pscustomobject]@{ user = $u.Name; gb = [math]::Round($b / 1GB, 1) } }
+  }
+  return [pscustomobject]@{
+    recycleBinGb    = [math]::Round($bin / 1GB, 1)
+    recycleBinOldGb = [math]::Round($binOld / 1GB, 1)
+    downloads       = @($dl | Sort-Object gb -Descending | Select-Object -First 10)
+    partial         = [bool]$state.partial
+  }
+}
+
+# Ordnerbaum loeschen, ohne Verknuepfungen zu folgen: Dateien und leere Ordner werden entfernt, eine Junction/ein
+# Symlink im Baum bleibt samt Ziel stehen (der Ordner darueber dann auch). Liefert geloeschte Bytes.
+function Remove-TreeNoFollow([string]$path, [datetime]$deadline) {
+  $freed = [long]0
+  $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+  if (-not $item -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $freed }
+  if ($item -is [System.IO.FileInfo]) {
+    try {
+      $len = $item.Length
+      if ($item.IsReadOnly) { $item.IsReadOnly = $false }
+      $item.Delete(); $freed += $len
+    } catch {}
+    return $freed
+  }
+  # Ordner: erst alle Unterordner einsammeln (tiefste zuletzt), Dateien loeschen, dann von unten die leeren Ordner.
+  $dirs = New-Object System.Collections.ArrayList
+  $stack = New-Object System.Collections.Stack
+  $stack.Push($item)
+  while ($stack.Count -gt 0 -and (Get-Date) -lt $deadline) {
+    $dir = $stack.Pop()
+    [void]$dirs.Add($dir)
+    $entries = @()
+    try { $entries = @($dir.GetFileSystemInfos()) } catch { continue }
+    foreach ($e in $entries) {
+      if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e); continue }
+      try {
+        $len = $e.Length
+        if (($e.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $e.Attributes = [System.IO.FileAttributes]::Normal }
+        $e.Delete(); $freed += $len
+      } catch {}
+    }
+  }
+  for ($k = $dirs.Count - 1; $k -ge 0; $k--) {
+    try { $dirs[$k].Refresh(); if (@($dirs[$k].GetFileSystemInfos()).Count -eq 0) { $dirs[$k].Delete() } } catch {}
+  }
+  return $freed
+}
+
+# Fernbefehl "empty-recycle-bin": Eintraege, die seit mindestens $RecycleMinAgeDays Tagen im Papierkorb liegen,
+# endgueltig loeschen. Die $I-Datei wird erst entfernt, wenn das Objekt ganz weg ist (sonst bleibt es sichtbar).
+function Invoke-EmptyRecycleBin([string]$binRoot = (Get-RecycleBinRoot)) {
+  $deadline = (Get-Date).AddSeconds($RecycleEmptyMaxSeconds)
+  $cut = (Get-Date).ToUniversalTime().AddDays(-$RecycleMinAgeDays)
+  $freed = [long]0; $done = 0; $kept = 0; $young = 0
+  foreach ($it in @(Get-RecycleBinItems $binRoot)) {
+    if ($it.deletedUtc -ge $cut) { $young++; continue }
+    if ((Get-Date) -ge $deadline) { $kept++; continue }
+    if (Test-Path -LiteralPath $it.data) { $freed += Remove-TreeNoFollow $it.data $deadline }
+    if (-not (Test-Path -LiteralPath $it.data)) {
+      try { [System.IO.File]::Delete($it.info); $done++ } catch { $kept++ }
+    } else { $kept++ }
+  }
+  $gb = [math]::Round($freed / 1GB, 2)
+  $summary = "$done Eintraege geloescht ($gb GB), $young juenger als $RecycleMinAgeDays Tage behalten"
+  if ($kept -gt 0) { $summary += ", $kept nicht loeschbar" }
+  $status = if ($kept -gt 0 -and $done -eq 0) { "failed" } else { "done" }
+  return New-CmdResult $status $summary ([pscustomobject]@{ deleted = $done; freedBytes = $freed; young = $young; failed = $kept })
+}
+
 # --- Fernbefehle (Update jetzt starten) ------------------------------------------
 # NUR diese festen Befehle werden ausgefuehrt - kein freies Skript, kein Invoke-Expression:
-#   windows-update | winget-upgrade | rescan | reboot
+#   windows-update | winget-upgrade | rescan | reboot | feature-update (v29, nur aus dem Einzeltermin der Wartung)
+#   | empty-recycle-bin (v31, nur Papierkorb-Eintraege aelter als 30 Tage)
 # Das CRM liefert sie nur aus, wenn fuer dieses Geraet freigegeben (Opt-in) und per Klick ausgeloest.
 # Die lokalen Voraussetzungen werden hier nochmals geprueft. Ein Neustart passiert NIE von selbst.
 $RiskyRoles = 'AD-DC', 'Hyper-V', 'SQL'
@@ -506,6 +657,8 @@ $CommandLimits = @{
   'reboot'         = @{ max = 3; hours = 12; minGapMinutes = 10 }
   'windows-update' = @{ max = 4; hours = 24; minGapMinutes = 0 }
   'winget-upgrade' = @{ max = 4; hours = 24; minGapMinutes = 0 }
+  'feature-update' = @{ max = 1; hours = 24; minGapMinutes = 0 }
+  'empty-recycle-bin' = @{ max = 2; hours = 24; minGapMinutes = 0 }
 }
 
 function Test-CommandsLocallyOff {
@@ -588,8 +741,12 @@ function Get-CommandRefusal($command, $p) {
         if (-not $fresh) { return "Keine erfolgreiche Sicherung der letzten 24 Stunden nachweisbar." }
       }
     }
+    'feature-update' {
+      $fu = Get-FeatureUpdateRefusal
+      if ($fu) { return $fu }
+    }
     default {
-      if ($command -ne 'winget-upgrade' -and $command -ne 'reboot') { return "Unbekannter Befehl." }
+      if ($command -ne 'winget-upgrade' -and $command -ne 'reboot' -and $command -ne 'empty-recycle-bin') { return "Unbekannter Befehl." }
       if ($isServer -and ($p.serverConfirmed -ne $true)) { return "Server-Bestaetigung fehlt." }
     }
   }
@@ -653,6 +810,164 @@ function Invoke-WindowsUpdateCore($whatIf = $false) {
   return New-CmdResult $status $summary ([pscustomobject]@{ installed = $ok; failed = $bad; rebootRequired = $reboot; items = @($items) })
 }
 
+# --- Feature-Update (v29) ------------------------------------------------------------------------------
+# Windows 11 auf $FeatureUpdateTarget ueber Windows Update - nur aus dem Einzeltermin der Wartung (abends, ein
+# Neustart folgt ueber den Wartungslauf, nie von hier aus). Damit Windows Update genau diese Version anbietet,
+# wird die Zielversion per Richtlinie gesetzt (TargetReleaseVersion) - sie bleibt stehen, damit das Geraet nicht
+# ungefragt auf eine spaetere Version springt. Eine Domaenen-Richtlinie kann sie wieder ueberschreiben.
+$FeatureUpdateTarget = '25H2'
+$FeatureUpdateTargetBuild = 26200
+$FeatureUpdateMinFreeGb = 20
+# v30: Bietet Windows Update das Upgrade nicht an (so bei den ersten 23H2-Geraeten am 09.12.2026 - die
+# Suchschnittstelle liefert Feature-Updates ohne WSUS offenbar nicht), uebernimmt der Windows-11-
+# Installationsassistent von Microsoft. Er laedt immer die aktuelle Version (derzeit 25H2), laeuft still und
+# soll mit /NoRestartUI nicht selbst neu starten - das ist nicht dokumentiert, darum zuerst auf dem
+# Vorab-Geraet pruefen. Gestartet wird nur eine gueltig von Microsoft signierte Datei.
+$FeatureUpdateAssistantUrl = 'https://go.microsoft.com/fwlink/?linkid=2171764'
+# Gesamtzeit des Befehls: unter der Laufzeitgrenze der Poll-Aufgabe (3 Std.) und der des CRM (4 Std.).
+$FeatureUpdateMaxMinutes = 165
+
+function Get-FeatureUpdateRefusal {
+  $os = Get-CimInstance Win32_OperatingSystem
+  if ([string]$os.Caption -match 'Server') { return "Feature-Update nur fuer Arbeitsplaetze." }
+  $build = [int]$os.BuildNumber
+  if ($build -lt 22000) { return "Kein Windows 11 (Build $build) - dafuer gibt es diesen Befehl nicht." }
+  if (Test-PendingReboot) { return "Neustart ausstehend - zuerst neu starten." }
+  $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+  if ($c -and ($c.FreeSpace / 1GB) -lt $FeatureUpdateMinFreeGb) { return "Zu wenig freier Platz auf C: (unter $FeatureUpdateMinFreeGb GB)." }
+  # Notebook am Akku: ein Abbruch mitten im Upgrade waere schlimmer als ein verschobener Termin.
+  $onBattery = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Where-Object { $_.BatteryStatus -eq 1 }).Count -gt 0
+  if ($onBattery) { return "Notebook laeuft auf Akku - bitte ans Netzteil." }
+  return $null
+}
+
+# Zielversion setzen; liefert die vorherige Vorgabe ("Windows 11 23H2") oder $null.
+function Set-FeatureUpdateTarget {
+  $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+  if (-not (Test-Path -LiteralPath $k)) { [void](New-Item -Path $k -Force) }
+  $prev = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+  $before = $null
+  if ($prev -and $prev.PSObject.Properties['TargetReleaseVersion'] -and $prev.TargetReleaseVersion -eq 1) {
+    $before = "$($prev.ProductVersion) $($prev.TargetReleaseVersionInfo)".Trim()
+  }
+  Set-ItemProperty -LiteralPath $k -Name TargetReleaseVersion -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $k -Name ProductVersion -Value 'Windows 11' -Type String
+  Set-ItemProperty -LiteralPath $k -Name TargetReleaseVersionInfo -Value $FeatureUpdateTarget -Type String
+  return $before
+}
+
+# Ist $title das Feature-Update auf die Zielversion? (reine Funktion, Test-Collector.ps1)
+function Test-FeatureUpdateTitle($title, $cats) {
+  $isFeature = (@($cats) -contains 'Upgrades') -or ([string]$title -match 'Windows 11, version|Feature update')
+  return $isFeature -and ([string]$title -match [regex]::Escape($FeatureUpdateTarget))
+}
+
+function Invoke-FeatureUpdate($whatIf = $false) {
+  $deadline = (Get-Date).AddMinutes($FeatureUpdateMaxMinutes)
+  $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+  if ($build -ge $FeatureUpdateTargetBuild) {
+    return New-CmdResult "done" "Bereits Windows 11 $FeatureUpdateTarget oder neuer (Build $build)." ([pscustomobject]@{ installed = 0; build = $build; rebootRequired = $false })
+  }
+  $before = if ($whatIf) { $null } else { Set-FeatureUpdateTarget }
+  $session  = New-Object -ComObject Microsoft.Update.Session
+  $searcher = $session.CreateUpdateSearcher()
+  $found = $searcher.Search("IsInstalled=0 and Type='Software'").Updates
+  $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+  foreach ($u in $found) {
+    $cats = @(); foreach ($c in $u.Categories) { $cats += $c.Name }
+    if (-not (Test-FeatureUpdateTitle $u.Title $cats)) { continue }
+    if (-not $whatIf) {
+      if ($u.IsHidden) { $u.IsHidden = $false }
+      if (-not $u.EulaAccepted) { $u.AcceptEula() }
+    }
+    [void]$coll.Add($u)
+    break
+  }
+  $info = [pscustomobject]@{ build = $build; target = $FeatureUpdateTarget; targetBefore = $before; title = $null; rebootRequired = $false; method = 'windows-update' }
+  if ($coll.Count -eq 0) {
+    return Invoke-FeatureUpdateAssistant $info $whatIf $deadline
+  }
+  $info.title = [string]$coll.Item(0).Title
+  if ($whatIf) { return New-CmdResult "done" "WhatIf: wuerde installieren: $($info.title)" $info }
+
+  $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll
+  $d = $dl.Download()
+  if ($d.ResultCode -ne 2 -and $d.ResultCode -ne 3) {
+    return New-CmdResult "failed" "Download von $FeatureUpdateTarget fehlgeschlagen (Code $($d.ResultCode))." $info
+  }
+  $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll; $inst.AllowSourcePrompts = $false
+  $r = $inst.Install()
+  $code = [int]$r.GetUpdateResult(0).ResultCode
+  $info.rebootRequired = [bool]$r.RebootRequired
+  if ($code -ne 2 -and $code -ne 3) {
+    return New-CmdResult "failed" "Feature-Update $FeatureUpdateTarget nicht installiert (Code $code, HResult $('0x{0:X8}' -f $r.GetUpdateResult(0).HResult))." $info
+  }
+  $summary = "Feature-Update $FeatureUpdateTarget vorbereitet" + $(if ($info.rebootRequired) { ", Neustart erforderlich" } else { "" })
+  return New-CmdResult "done" $summary $info
+}
+
+# Gueltig signiert von Microsoft? Auch katalogsignierte Windows-Dateien zaehlen (Test-Collector.ps1).
+function Test-MicrosoftSigned($path) {
+  $s = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction SilentlyContinue
+  if (-not $s -or $s.Status -ne 'Valid' -or -not $s.SignerCertificate) { return $false }
+  return ([string]$s.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)')
+}
+
+# Fortschritt des laufenden Windows-Setups in Prozent (fluechtiger Schluessel, nach einem Neustart weg) oder $null.
+function Get-FeatureSetupProgress {
+  $v = Safe { (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\Setup\MoSetup\Volatile' -ErrorAction Stop).SetupProgress } $null
+  if ($null -eq $v) { return $null }
+  return [int]$v
+}
+
+# Ist das Upgrade fertig vorbereitet (wartet nur noch auf den Neustart)? (reine Funktion, Test-Collector.ps1)
+function Test-FeatureSetupReady($progress, $pendingReboot) {
+  return [bool]$pendingReboot -or ($null -ne $progress -and [int]$progress -ge 100)
+}
+
+$FeatureUpdateAssistantProcesses = 'Windows11InstallationAssistant', 'Windows10UpgraderApp'
+
+function Invoke-FeatureUpdateAssistant($info, $whatIf, $deadline) {
+  $info | Add-Member -NotePropertyName setupProgress -NotePropertyValue $null -Force
+  $info.method = 'assistant'
+  if ($whatIf) { return New-CmdResult "done" "WhatIf: Windows Update bietet $FeatureUpdateTarget nicht an - wuerde den Windows-11-Installationsassistenten starten." $info }
+  $dir = Join-Path $AgentDir "FeatureUpdate"
+  $logs = Join-Path $dir "Logs"
+  [void](New-Item -ItemType Directory -Force -Path $logs)
+  $exe = Join-Path $dir "Windows11InstallationAssistant.exe"
+  Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+  try {
+    $null = Invoke-WebRequest -Uri $FeatureUpdateAssistantUrl -OutFile $exe -UseBasicParsing -TimeoutSec 600
+  } catch {
+    return New-CmdResult "failed" "Windows Update bietet $FeatureUpdateTarget nicht an; Installationsassistent nicht ladbar: $($_.Exception.Message)" $info
+  }
+  if (-not (Test-MicrosoftSigned $exe)) {
+    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    return New-CmdResult "failed" "Installationsassistent ohne gueltige Microsoft-Signatur - nicht gestartet." $info
+  }
+  $proc = Start-Process -FilePath $exe -PassThru -ArgumentList @('/QuietInstall', '/SkipEULA', '/Auto', 'Upgrade', '/NoRestartUI', '/CopyLogs', "`"$logs`"")
+  $null = $proc.Handle
+  # Der Assistent uebergibt an Windows10UpgraderApp und beendet sich evtl. vorher - auf beide warten.
+  $ready = $false; $alive = $true
+  while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 30
+    $ready = Test-FeatureSetupReady (Get-FeatureSetupProgress) (Test-PendingReboot)
+    if ($ready) { break }
+    $alive = @(Get-Process -Name $FeatureUpdateAssistantProcesses -ErrorAction SilentlyContinue).Count -gt 0
+    if (-not $alive) { break }
+  }
+  $info.setupProgress = Get-FeatureSetupProgress
+  if ($ready -or (Test-FeatureSetupReady $info.setupProgress (Test-PendingReboot))) {
+    $info.rebootRequired = $true
+    return New-CmdResult "done" "Feature-Update $FeatureUpdateTarget ueber den Installationsassistenten vorbereitet, Neustart erforderlich" $info
+  }
+  $pct = if ($null -ne $info.setupProgress) { " (Fortschritt $($info.setupProgress) %)" } else { "" }
+  if ($alive) {
+    return New-CmdResult "failed" "Installationsassistent nach $FeatureUpdateMaxMinutes Min. nicht fertig$pct - laeuft weiter, Neustart folgt nicht automatisch." $info
+  }
+  return New-CmdResult "failed" "Installationsassistent ohne Ergebnis beendet$pct - Protokolle unter $logs (Kompatibilitaet pruefen)." $info
+}
+
 function Invoke-WingetUpgradeAll($whatIf = $false) {
   $exe = Get-WingetExe
   if (-not $exe) { return New-CmdResult "failed" "winget ist auf diesem Geraet nicht verfuegbar." $null }
@@ -688,6 +1003,8 @@ function Invoke-AgentCommand($command, $p) {
     'rescan' { return New-CmdResult "done" "Neu eingelesen." $null }   # der Bericht folgt direkt nach dem Befehl
     'windows-update' { return Invoke-WindowsUpdateInstall $false $p }
     'winget-upgrade' { return Invoke-WingetUpgradeAll }
+    'feature-update' { return Invoke-FeatureUpdate }
+    'empty-recycle-bin' { return Invoke-EmptyRecycleBin }
     'reboot' {
       & shutdown.exe /r /t 300 /c "Neustart durch IT-Solutions (Wartung) in 5 Minuten. Abbrechen: shutdown /a"
       return New-CmdResult "done" "Neustart in 5 Minuten geplant." $null
@@ -1346,12 +1663,15 @@ function Invoke-RustDesk($rd) {
 # Ausgefuehrt wird NUR, was in $SelfHealActions steht - kein freier Befehl. Der Agent prueft selbst nach:
 # ein Dienst wird nur gestartet, wenn er jetzt Autostart UND gestoppt ist; gestoppt wird nie etwas.
 # Ergebnisse [{ id, ok, detail }] stehen im Zustand (selfHealResults) und gehen mit dem naechsten Bericht raus.
-$SelfHealActions = @("service-start", "defender-update")
+$SelfHealActions = @("service-start", "defender-update", "disk-cleanup")
 $SelfHealMaxPerRun = 5
 $SelfHealServiceWaitSec = 30
 # v26: eigene Grenze am Geraet je Aktion und Ziel in 24 Stunden (wie SELFHEAL_LIMITS im CRM) - greift auch,
 # wenn das CRM sich irrt. Gezaehlt werden ausgefuehrte Versuche (selfHealLog im Zustand).
-$SelfHealLimits = @{ "service-start" = 2; "defender-update" = 4 }
+$SelfHealLimits = @{ "service-start" = 2; "defender-update" = 4; "disk-cleanup" = 1 }
+# v28: C: aufraeumen - nur Dateien aelter als so viele Tage, hoechstens so lange je Lauf.
+$DiskCleanupMinAgeDays = 7
+$DiskCleanupMaxSeconds = 300
 
 # Huellen um Dienst- und Defender-Aufrufe (Test-Collector.ps1 ersetzt sie durch Testdoppel).
 function Get-AgentService([string]$name) {
@@ -1369,6 +1689,64 @@ function Start-AgentService([string]$name) {
 }
 function Update-AgentDefender { Update-MpSignature -ErrorAction Stop }
 
+# v28: Aufraeum-Ordner fuer "disk-cleanup" - feste Liste, nie Benutzerdaten (Dokumente, Downloads, Papierkorb).
+function Get-DiskCleanupRoots {
+  $roots = @(
+    (Join-Path $env:windir "Temp"),
+    (Join-Path $env:windir "SoftwareDistribution\Download"),
+    (Join-Path $env:ProgramData "Microsoft\Windows\WER\ReportQueue"),
+    (Join-Path $env:ProgramData "Microsoft\Windows\WER\ReportArchive")
+  )
+  $users = Join-Path $env:SystemDrive "Users"
+  foreach ($u in @(Get-ChildItem -LiteralPath $users -Directory -Force -ErrorAction SilentlyContinue)) {
+    if (($u.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    $roots += (Join-Path $u.FullName "AppData\Local\Temp")
+  }
+  return @($roots | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+}
+
+# Dateien unter $root, die aelter als $cutoff sind, loeschen. Verknuepfte Ordner (Junction/Symlink) werden NIE
+# betreten - auch nicht der Startordner selbst. Gesperrte Dateien werden uebersprungen. Liefert geloeschte Bytes.
+function Remove-OldFiles([string]$root, [datetime]$cutoff, [datetime]$deadline) {
+  $freed = [long]0
+  if (Test-ReparsePoint $root) { return $freed }
+  $stack = New-Object System.Collections.Stack
+  $stack.Push((New-Object System.IO.DirectoryInfo($root)))
+  while ($stack.Count -gt 0 -and (Get-Date) -lt $deadline) {
+    $dir = $stack.Pop()
+    $entries = @()
+    try { $entries = @($dir.GetFileSystemInfos()) } catch { continue }
+    foreach ($e in $entries) {
+      if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e); continue }
+      if ($e.LastWriteTimeUtc -ge $cutoff.ToUniversalTime()) { continue }
+      try {
+        $len = $e.Length
+        if (($e.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $e.Attributes = [System.IO.FileAttributes]::Normal }
+        $e.Delete()
+        $freed += $len
+      } catch {}
+    }
+  }
+  return $freed
+}
+
+# C: aufraeumen (Selbstheilung v28). Liefert { freedBytes, usedPct } - usedPct = Belegung danach.
+function Invoke-AgentDiskCleanup {
+  $deadline = (Get-Date).AddSeconds($DiskCleanupMaxSeconds)
+  $cutoff = (Get-Date).AddDays(-$DiskCleanupMinAgeDays)
+  $before = [long](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace
+  $deleted = [long]0
+  foreach ($r in (Get-DiskCleanupRoots)) { $deleted += Remove-OldFiles $r $cutoff $deadline }
+  if ((Get-Command Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+    try { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop | Out-Null } catch {}
+  }
+  $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+  $gain = [long]$disk.FreeSpace - $before
+  $pct = if ($disk.Size -gt 0) { [math]::Round(100 * (1 - $disk.FreeSpace / $disk.Size), 1) } else { $null }
+  return [pscustomobject]@{ freedBytes = [math]::Max($deleted, $gain); usedPct = $pct }
+}
+
 function Test-SelfHealLocallyOff {
   if (Test-CommandsLocallyOff) { return $true }
   return [bool]($cfg.PSObject.Properties["selfHeal"] -and $cfg.selfHeal -eq $false)
@@ -1382,6 +1760,7 @@ function Get-SelfHealActionError($a) {
   $t = [string]$a.target
   if (-not $t -or $t.Length -gt 200) { return "Ziel ungueltig" }
   if ($a.action -eq "defender-update" -and $t -ne "defender") { return "Ziel ungueltig" }
+  if ($a.action -eq "disk-cleanup" -and $t -ne "C:") { return "Ziel ungueltig" }
   return $null
 }
 
@@ -1429,6 +1808,15 @@ function Invoke-SelfHealAction($a) {
       $after = Get-AgentService ([string]$s.Name)
       if ($after -and $after.State -eq "Running") { return (New-SelfHealResult $a.id $true "gestartet") }
       return (New-SelfHealResult $a.id $false "startet nicht (Zustand $(if ($after) { $after.State } else { '?' }))")
+    }
+    if ($a.action -ceq "disk-cleanup") {
+      $limit = Get-SelfHealLimitRefusal "disk-cleanup" "C:"
+      if ($limit) { return (New-SelfHealResult $a.id $false $limit) }
+      Add-SelfHealLog "disk-cleanup" "C:"
+      $r = Invoke-AgentDiskCleanup
+      $gb = [math]::Round($r.freedBytes / 1GB, 1, [MidpointRounding]::AwayFromZero).ToString([Globalization.CultureInfo]::InvariantCulture)
+      $tail = if ($null -ne $r.usedPct) { ", C: jetzt " + ([string]$r.usedPct).Replace(",", ".") + " % belegt" } else { "" }
+      return (New-SelfHealResult $a.id $true "$gb GB frei gemacht$tail")
     }
     $limit = Get-SelfHealLimitRefusal "defender-update" "defender"
     if ($limit) { return (New-SelfHealResult $a.id $false $limit) }
@@ -1595,6 +1983,26 @@ if ($Poll) {
   exit 0
 }
 
+# Grund eines gescheiterten Selbsttests fuer den Bericht (v27): Exitcode bzw. Zeitueberschreitung und die
+# letzten Zeilen aus Standardfehler und -ausgabe. Kontrollzeichen raus, hoechstens 1500 Zeichen - der Text
+# landet im CRM und darf nie den Bericht sprengen.
+function Get-SelfTestDetail {
+  param($Exit, [bool]$TimedOut, [string]$StartError, [string]$OutLog, [string]$ErrLog)
+  $parts = @()
+  if ($StartError) { $parts += "Start fehlgeschlagen: $StartError" }
+  elseif ($TimedOut) { $parts += "Zeitueberschreitung (10 min)" }
+  elseif ($null -ne $Exit) { $parts += "Exitcode $Exit" }
+  foreach ($f in @($ErrLog, $OutLog)) {
+    if (-not $f) { continue }
+    $lines = @()
+    try { $lines = @(Get-Content -LiteralPath $f -Tail 12 -ErrorAction Stop | Where-Object { $_ -and $_.Trim() }) } catch {}
+    if ($lines.Count -gt 0) { $parts += ($lines -join " | ") }
+  }
+  $text = ($parts -join " || ") -replace "[\x00-\x1f\x7f]", " "
+  if ($text.Length -gt 1500) { $text = $text.Substring($text.Length - 1500) }
+  return $text
+}
+
 # --- Signiertes Self-Update --------------------------------------------------
 # Best-effort: jeder Fehler laesst die aktuelle Version unveraendert weiterlaufen.
 # $updateStatus landet im Report, damit das CRM sieht, ob Updates ankommen:
@@ -1613,6 +2021,8 @@ if ($Poll) {
 #     versucht - erst eine neu signierte.
 $ExitReportNotSent = 3
 $updateStatus = "uptodate"
+# Grund einer Ablehnung (Selbsttest/Rueckfall), kurz und bereinigt - nur gesetzt, wenn abgelehnt (v27).
+$updateDetail = $null
 if (-not $SelfTest) {
   try {
     $apiBase = $cfg.reportUrl -replace '/api/agent/report$', ''
@@ -1651,6 +2061,7 @@ if (-not $SelfTest) {
         } elseif ($rejected -and [string]$rejected.sig -eq $sigId) {
           # Diese Fassung ist hier schon gescheitert - nicht alle zwei Stunden neu versuchen.
           $updateStatus = [string]$rejected.status
+          if ($rejected.PSObject.Properties["detail"]) { $updateDetail = [string]$rejected.detail }
         } else {
           $errs = $null
           [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$errs)
@@ -1664,24 +2075,31 @@ if (-not $SelfTest) {
             # Selbsttest der neuen Datei (eigener Name mit .ps1 - powershell -File nimmt nichts anderes).
             $nextFile = Join-Path $PSScriptRoot "collector.next.ps1"
             $testLog = Join-Path $AgentDir "selftest.log"
+            $testErrLog = Join-Path $AgentDir "selftest.err.log"
             [System.IO.File]::WriteAllBytes($nextFile, $remoteBytes)
             $testOk = $false
+            $testExit = $null
+            $testTimedOut = $false
+            $testStartError = ""
             try {
-              $proc = Start-Process -FilePath "powershell.exe" -PassThru -NoNewWindow -RedirectStandardOutput $testLog -ArgumentList @(
+              $proc = Start-Process -FilePath "powershell.exe" -PassThru -NoNewWindow -RedirectStandardOutput $testLog -RedirectStandardError $testErrLog -ArgumentList @(
                 "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$nextFile`"", "-SelfTest")
               $null = $proc.Handle   # sonst ist ExitCode nach dem Ende leer (siehe winget)
               if ($proc.WaitForExit(600000)) {
+                $testExit = $proc.ExitCode
                 $out = ""
                 try { $out = [string](Get-Content -LiteralPath $testLog -Raw -ErrorAction Stop) } catch {}
                 $testOk = ($proc.ExitCode -eq 0) -and ($out -match "(?m)^SELFTEST-OK $remoteVersion\s*$")
               } else {
+                $testTimedOut = $true
                 try { $proc.Kill() } catch {}
               }
-            } catch {}
+            } catch { $testStartError = $_.Exception.Message }
             if (-not $testOk) {
               Remove-Item -LiteralPath $nextFile -Force -ErrorAction SilentlyContinue
               $updateStatus = "selftest-failed-$remoteVersion"
-              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; at = (Get-Date).ToUniversalTime().ToString("o") }) }
+              $updateDetail = Get-SelfTestDetail -Exit $testExit -TimedOut $testTimedOut -StartError $testStartError -OutLog $testLog -ErrLog $testErrLog
+              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; detail = $updateDetail; at = (Get-Date).ToUniversalTime().ToString("o") }) }
               Write-Warning "Self-Update abgelehnt: Selbsttest der Version $remoteVersion fehlgeschlagen."
             } else {
               Copy-Item -LiteralPath $PSCommandPath -Destination "$PSCommandPath.bak" -Force
@@ -1694,7 +2112,8 @@ if (-not $SelfTest) {
               # Neue Version ist gescheitert: alte Datei zurueck, mit dieser Instanz weitermachen und es melden.
               Copy-Item -LiteralPath "$PSCommandPath.bak" -Destination $PSCommandPath -Force
               $updateStatus = "rolled-back-from-$remoteVersion"
-              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; at = (Get-Date).ToUniversalTime().ToString("o") }) }
+              $updateDetail = "Exitcode $code beim ersten Lauf"
+              Safe { Set-AgentStateValue "rejectedUpdate" ([pscustomobject]@{ sig = $sigId; status = $updateStatus; detail = $updateDetail; at = (Get-Date).ToUniversalTime().ToString("o") }) }
               Write-Warning "Self-Update zurueckgenommen: Version $remoteVersion endete mit Exitcode $code."
             }
           }
@@ -1778,6 +2197,9 @@ $pendingUpdates = if ($updInfo) { $updInfo.count } else { $null }
 
 # Neustart ausstehend? (Windows Update / Komponentenwartung)
 $pendingReboot = Safe { Test-PendingReboot } $null
+
+# v31: wo liegt der Platz auf C:, der nicht aufgeraeumt wird (Papierkorb, Downloads)?
+$userData = Safe { Get-UserDataSpace } $null
 
 $ramTotalGb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
 $ramUsedGb  = [math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB, 1)
@@ -1991,6 +2413,7 @@ if (-not $DryRun) { Safe { Register-PollTask }; Safe { Set-MainTaskInterval }; S
 $payload = [pscustomobject]@{
   collectorVersion = $CollectorVersion
   updateStatus     = $updateStatus
+  updateDetail     = $updateDetail
   collectSeconds   = [math]::Round(((Get-Date) - $started).TotalSeconds, 0)
   timing           = $timing
   hostname         = $env:COMPUTERNAME
@@ -2024,6 +2447,8 @@ $payload = [pscustomobject]@{
   teamviewer       = $tvInfo
   # v21: Stand von RustDesk nach dem letzten Lauf { id, version, state, error } - nie ein Kennwort.
   rustdesk         = $rustdeskReport
+  # v31: Groesse von Papierkorb und Downloads (nur Zahlen, keine Namen) { recycleBinGb, recycleBinOldGb, downloads, partial }
+  userData         = $userData
   # v25: Ergebnisse der Selbstheilung seit dem letzten Bericht [{ id, ok, detail }]
   selfHealResults  = @((Get-AgentState).selfHealResults | Where-Object { $_ })
   agent            = [pscustomobject]@{
